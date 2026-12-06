@@ -3,8 +3,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use atto_control_protocol::{
-    ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot, RestartActorRequest,
-    RuntimeError, ScaleGroupRequest,
+    ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
+    RestartActorRequest, RuntimeError, ScaleGroupRequest,
 };
 use reqwest::Client;
 use tokio::sync::RwLock;
@@ -122,6 +122,13 @@ async fn decode_response<T: serde::de::DeserializeOwned>(
 #[async_trait]
 pub trait RuntimeOperations: Send + Sync {
     async fn snapshot(&self, target: &RuntimeTarget) -> anyhow::Result<ProcessSnapshot>;
+    async fn actors(
+        &self,
+        target: &RuntimeTarget,
+        cursor: Option<&str>,
+        limit: u16,
+        sort: &str,
+    ) -> anyhow::Result<ActorPage>;
     async fn scale_group(&self, target: &RuntimeTarget, group: &str, request: &ScaleGroupRequest)
         -> anyhow::Result<OperationAccepted>;
     async fn deploy(&self, target: &RuntimeTarget, request: &DeployRequest)
@@ -134,6 +141,28 @@ pub trait RuntimeOperations: Send + Sync {
 impl RuntimeOperations for HttpRuntimeClient {
     async fn snapshot(&self, target: &RuntimeTarget) -> anyhow::Result<ProcessSnapshot> {
         self.get_json(target, "snapshot").await
+    }
+
+    async fn actors(
+        &self,
+        target: &RuntimeTarget,
+        cursor: Option<&str>,
+        limit: u16,
+        sort: &str,
+    ) -> anyhow::Result<ActorPage> {
+        let mut endpoint = Self::endpoint(target, "actors")?;
+        {
+            let mut query = endpoint.query_pairs_mut();
+            query.append_pair("limit", &limit.to_string());
+            query.append_pair("sort", sort);
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", cursor);
+            }
+        }
+        let response = self.client.get(endpoint)
+            .bearer_auth(target.token.as_ref())
+            .send().await.context("list actors from Atto runtime process")?;
+        decode_response(response).await
     }
 
     async fn scale_group(&self, target: &RuntimeTarget, group: &str, request: &ScaleGroupRequest)
