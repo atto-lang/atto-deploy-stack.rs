@@ -87,20 +87,34 @@ async fn record_intent(
 fn accepted_from_record(
     operation: &OperationRecord,
 ) -> Result<Option<OperationAccepted>, ApiError> {
-    if !matches!(&operation.status, OperationStatus::Accepted | OperationStatus::Running | OperationStatus::Converged) {
+    if !matches!(
+        &operation.status,
+        OperationStatus::Accepted | OperationStatus::Running | OperationStatus::Converged
+    ) {
         return Ok(None);
     }
     let operation_id = operation.runtime_operation_id.ok_or_else(|| {
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "accepted operation is missing its runtime receipt".into(), false)
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "accepted operation is missing its runtime receipt".into(),
+            false,
+        )
     })?;
     let accepted_at_unix_ms = operation.runtime_accepted_at_unix_ms.ok_or_else(|| {
-        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "accepted operation is missing its runtime timestamp".into(), false)
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "accepted operation is missing its runtime timestamp".into(),
+            false,
+        )
     })?;
     Ok(Some(OperationAccepted {
         api_version: API_VERSION,
         operation_id,
         accepted_at_unix_ms,
-        message: operation.runtime_message.clone().unwrap_or_else(|| "Runtime accepted the operation".into()),
+        message: operation
+            .runtime_message
+            .clone()
+            .unwrap_or_else(|| "Runtime accepted the operation".into()),
     }))
 }
 
@@ -113,7 +127,11 @@ async fn record_runtime_acceptance(
     let runtime_id = accepted.operation_id;
     let accepted_at = accepted.accepted_at_unix_ms;
     if accepted.api_version != API_VERSION {
-        return Err(ApiError(StatusCode::BAD_GATEWAY, "runtime returned an unsupported operation receipt version".into(), false));
+        return Err(ApiError(
+            StatusCode::BAD_GATEWAY,
+            "runtime returned an unsupported operation receipt version".into(),
+            false,
+        ));
     }
     let message = "Runtime accepted the operation".to_owned();
     tokio::task::spawn_blocking(move || {
@@ -277,7 +295,11 @@ async fn scale_group(
             return Ok(Json(accepted));
         }
         if operation.status == OperationStatus::Failed {
-            return Err(ApiError(StatusCode::CONFLICT, "operation already failed; use a new idempotency key for a new attempt".into(), false));
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "operation already failed; use a new idempotency key for a new attempt".into(),
+                false,
+            ));
         }
     }
     match state.runtime.scale_group(&process, &group, &request).await {
