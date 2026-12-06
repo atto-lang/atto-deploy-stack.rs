@@ -35,3 +35,15 @@ Process RSS is an operating-system measurement and will not generally equal the 
 ## Compatibility
 
 The Rust crate `atto-control-protocol` is the source of truth for the initial Rust wire types. Backend adapters must implement equivalent schemas and cross-backend conformance tests before claiming support. Breaking changes require a new API version; additive optional fields are preferred.
+
+
+## Hardened transport requirements
+
+- The control plane rejects duplicate process IDs during startup and caps configured process endpoints at 128.
+- Process summaries are queried with bounded concurrency (at most 16 runtime probes in flight).
+- Actor pages include the process ID and are rejected if they identify a different process, exceed the requested page size, or return an oversized next cursor.
+- The API rejects request bodies larger than 64 KiB and never caches authenticated API responses.
+- Runtime HTTP redirects are disabled so bearer credentials cannot be forwarded to redirect destinations.
+- Resource path segments `.` and `..` are invalid, including when the rest of the value would otherwise be a valid path segment.
+- The console selects one process for actor inspection and fetches one bounded page at a time rather than fan-out querying every process on every refresh.
+- The console HTML uses restrictive security headers, including a same-origin-only connection policy and frame denial.
