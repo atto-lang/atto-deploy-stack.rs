@@ -9,7 +9,8 @@ use axum::{
 use atto_control_protocol::{
     API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
     RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_api_version,
-    validate_replica_count, validate_resource_name,
+    validate_idempotency_key, validate_memory_limit, validate_replica_count,
+    validate_resource_name,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -204,6 +205,7 @@ async fn scale_group(
     validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
     validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
+    validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
     let accepted = state.runtime.scale_group(&process, &group, &request)
         .await.map_err(runtime_failure)?;
@@ -221,6 +223,17 @@ async fn deploy(
     validate_resource_name(&request.group).map_err(|e| bad_request(e.to_string()))?;
     validate_resource_name(&request.version).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.replicas).map_err(|e| bad_request(e.to_string()))?;
+    validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
+    validate_memory_limit(request.memory_limit_bytes_per_actor)
+        .map_err(|e| bad_request(e.to_string()))?;
+    if matches!(
+        request.state_model,
+        atto_control_protocol::GroupStateModel::Singleton
+            | atto_control_protocol::GroupStateModel::StatefulUnmanaged
+    ) && request.replicas != 1
+    {
+        return Err(bad_request("singleton and stateful-unmanaged groups must be deployed with exactly one replica"));
+    }
     let process = target(&state, process_id).await?;
     let accepted = state.runtime.deploy(&process, &request).await.map_err(runtime_failure)?;
     Ok(Json(accepted))
@@ -232,7 +245,8 @@ async fn restart_actor(
     Json(request): Json<RestartActorRequest>,
 ) -> Result<Json<OperationAccepted>, ApiError> {
     validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
-    if request.actor.id != actor_id || request.actor.generation == 0 {
+    validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
+    if request.actor.id.is_nil() || request.actor.id != actor_id || request.actor.generation == 0 {
         return Err(bad_request("actor reference does not match path or has generation zero"));
     }
     if request.reason.trim().is_empty() || request.reason.len() > 512 {
