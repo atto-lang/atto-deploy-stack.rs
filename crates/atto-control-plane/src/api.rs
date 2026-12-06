@@ -81,7 +81,17 @@ async fn record_intent(
     let result = tokio::task::spawn_blocking(move || ledger.record_intent(&intent))
         .await
         .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?;
-    result.map_err(ledger_failure)
+    result.map_err(|error| {
+        if error.to_string().contains("idempotency key was already used for a different command") {
+            ApiError(
+                StatusCode::CONFLICT,
+                "idempotency key already identifies a different command".into(),
+                false,
+            )
+        } else {
+            ledger_failure(error)
+        }
+    })
 }
 
 fn accepted_from_record(
