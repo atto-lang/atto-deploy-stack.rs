@@ -11,7 +11,9 @@ pub async fn require_bearer(
     request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let supplied = request.headers().get(AUTHORIZATION)
+    let supplied = request
+        .headers()
+        .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -31,7 +33,9 @@ mod tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
-    async fn ok() -> &'static str { "ok" }
+    async fn ok() -> &'static str {
+        "ok"
+    }
 
     #[tokio::test]
     async fn api_route_requires_exact_bearer_token() {
@@ -42,7 +46,11 @@ mod tests {
                 require_bearer,
             ));
 
-        let unauthorized = app.clone().oneshot(Request::new(Body::empty())).await.unwrap();
+        let unauthorized = app
+            .clone()
+            .oneshot(Request::new(Body::empty()))
+            .await
+            .unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
         let mut wrong_token = Request::new(Body::empty());
