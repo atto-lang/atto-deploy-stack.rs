@@ -645,7 +645,7 @@ mod tests {
                     None,
                     None,
                     None,
-                    "bad\\nsummary",
+                    "bad\nsummary",
                 )
                 .is_err()
         );
