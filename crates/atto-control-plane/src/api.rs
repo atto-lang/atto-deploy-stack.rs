@@ -499,6 +499,20 @@ mod tests {
     }
 
     #[test]
+    fn stale_runtime_incarnation_is_returned_as_http_conflict() {
+        let error = anyhow::Error::new(crate::runtime::RuntimeHttpError {
+            status: StatusCode::CONFLICT.as_u16(),
+            code: "stale_process_generation".to_owned(),
+            message: "process has restarted; refresh the snapshot".to_owned(),
+            retryable: false,
+        });
+        let api_error = runtime_failure(error);
+        assert_eq!(api_error.status, StatusCode::CONFLICT);
+        assert_eq!(api_error.code, "stale_process_generation");
+        assert!(!api_error.retryable);
+    }
+
+    #[test]
     fn actor_pages_must_belong_to_the_requested_process() {
         let expected_id = Uuid::new_v4();
         let other_id = Uuid::new_v4();
