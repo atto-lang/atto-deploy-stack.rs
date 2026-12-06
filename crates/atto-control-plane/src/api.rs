@@ -87,7 +87,7 @@ async fn record_intent(
 fn accepted_from_record(
     operation: &OperationRecord,
 ) -> Result<Option<OperationAccepted>, ApiError> {
-    if !matches!(operation.status, OperationStatus::Accepted | OperationStatus::Running | OperationStatus::Converged) {
+    if !matches!(&operation.status, OperationStatus::Accepted | OperationStatus::Running | OperationStatus::Converged) {
         return Ok(None);
     }
     let operation_id = operation.runtime_operation_id.ok_or_else(|| {
@@ -340,7 +340,12 @@ async fn deploy(
     match state.runtime.deploy(&process, &request).await {
         Ok(accepted) => {
             record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(accepted))
+            Ok(Json(OperationAccepted {
+                api_version: API_VERSION,
+                operation_id: accepted.operation_id,
+                accepted_at_unix_ms: accepted.accepted_at_unix_ms,
+                message: "Runtime accepted the operation".into(),
+            }))
         }
         Err(error) => {
             record_dispatch_unknown(
@@ -432,7 +437,12 @@ async fn restart_actor(
     match state.runtime.restart_actor(&process, &actor, &request).await {
         Ok(accepted) => {
             record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(accepted))
+            Ok(Json(OperationAccepted {
+                api_version: API_VERSION,
+                operation_id: accepted.operation_id,
+                accepted_at_unix_ms: accepted.accepted_at_unix_ms,
+                message: "Runtime accepted the operation".into(),
+            }))
         }
         Err(error) => {
             record_dispatch_unknown(
