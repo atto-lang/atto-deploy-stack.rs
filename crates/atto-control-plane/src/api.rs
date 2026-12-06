@@ -44,6 +44,18 @@ fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, message.into(), false)
 }
 
+async fn harden_api_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
 async fn target(state: &AppState, process_id: Uuid) -> Result<RuntimeTarget, ApiError> {
     state.registry.get(process_id).await.ok_or_else(|| {
         ApiError(StatusCode::NOT_FOUND, "unknown process ID".into(), false)
@@ -242,6 +254,7 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
         .route("/processes/{process_id}/deployments", post(deploy))
         .route("/processes/{process_id}/actors/{actor_id}/restart", post(restart_actor))
         .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::map_response(harden_api_response))
         .layer(middleware::from_fn_with_state(token, require_bearer));
 
     Router::new()
