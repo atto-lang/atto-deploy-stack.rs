@@ -193,6 +193,10 @@ pub enum ProtocolError {
     InvalidResourceName,
     #[error("replica count must be between 1 and 100000")]
     InvalidReplicaCount,
+    #[error("idempotency key must not be the nil UUID")]
+    InvalidIdempotencyKey,
+    #[error("memory limit must be greater than zero")]
+    InvalidMemoryLimit,
 }
 
 pub fn validate_api_version(version: u16) -> Result<(), ProtocolError> {
@@ -223,6 +227,22 @@ pub fn validate_replica_count(replicas: u32) -> Result<(), ProtocolError> {
         Ok(())
     } else {
         Err(ProtocolError::InvalidReplicaCount)
+    }
+}
+
+pub fn validate_idempotency_key(key: Uuid) -> Result<(), ProtocolError> {
+    if key.is_nil() {
+        Err(ProtocolError::InvalidIdempotencyKey)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn validate_memory_limit(limit: Option<u64>) -> Result<(), ProtocolError> {
+    if limit == Some(0) {
+        Err(ProtocolError::InvalidMemoryLimit)
+    } else {
+        Ok(())
     }
 }
 
@@ -267,5 +287,18 @@ mod tests {
         assert!(validate_replica_count(100_000).is_ok());
         assert!(validate_replica_count(0).is_err());
         assert!(validate_replica_count(100_001).is_err());
+    }
+
+    #[test]
+    fn rejects_nil_idempotency_keys() {
+        assert!(validate_idempotency_key(Uuid::nil()).is_err());
+        assert!(validate_idempotency_key(Uuid::new_v4()).is_ok());
+    }
+
+    #[test]
+    fn rejects_zero_memory_limits() {
+        assert!(validate_memory_limit(Some(0)).is_err());
+        assert!(validate_memory_limit(Some(1)).is_ok());
+        assert!(validate_memory_limit(None).is_ok());
     }
 }
