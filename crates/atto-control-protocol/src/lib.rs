@@ -122,9 +122,19 @@ pub struct ProcessSnapshot {
     pub memory: ProcessMemory,
     pub cpu: ProcessCpu,
     pub groups: Vec<ActorGroupSnapshot>,
-    pub actors: Vec<ActorSnapshot>,
     /// False means counters may have been sampled across concurrent updates.
     pub accounting_consistent: bool,
+}
+
+/// Bounded page of actors. The cursor is opaque to clients and bound to the
+/// process snapshot generation by the runtime implementation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActorPage {
+    pub api_version: u16,
+    pub sampled_at_unix_ms: u64,
+    pub actors: Vec<ActorSnapshot>,
+    pub next_cursor: Option<String>,
+    pub total_estimate: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
