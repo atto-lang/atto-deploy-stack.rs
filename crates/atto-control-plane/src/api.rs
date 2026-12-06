@@ -122,6 +122,25 @@ async fn record_runtime_acceptance(
     .map_err(ledger_failure)
 }
 
+async fn record_dispatch_unknown(
+    state: &AppState,
+    operation_id: Uuid,
+    summary: &'static str,
+) -> Result<(), ApiError> {
+    let ledger = state.ledger.clone();
+    tokio::task::spawn_blocking(move || {
+        ledger.record_dispatch_unknown(
+            operation_id,
+            "runtime_outcome_unknown",
+            summary,
+        )
+    })
+    .await
+    .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?
+    .map(|_| ())
+    .map_err(ledger_failure)
+}
+
 async fn transition_pending(
     state: &AppState,
     operation: OperationRecord,
@@ -285,12 +304,9 @@ async fn scale_group(
             Ok(Json(accepted))
         }
         Err(error) => {
-            transition_pending(
+            record_dispatch_unknown(
                 &state,
-                operation,
-                OperationStatus::DispatchUnknown,
-                "dispatch_unknown",
-                Some("runtime_outcome_unknown"),
+                operation.operation_id,
                 "Runtime response was not received; retry only with the same idempotency key",
             )
             .await?;
@@ -340,12 +356,9 @@ async fn deploy(
             Ok(Json(accepted))
         }
         Err(error) => {
-            transition_pending(
+            record_dispatch_unknown(
                 &state,
-                operation,
-                OperationStatus::DispatchUnknown,
-                "dispatch_unknown",
-                Some("runtime_outcome_unknown"),
+                operation.operation_id,
                 "Runtime response was not received; retry only with the same idempotency key",
             )
             .await?;
@@ -435,12 +448,9 @@ async fn restart_actor(
             Ok(Json(accepted))
         }
         Err(error) => {
-            transition_pending(
+            record_dispatch_unknown(
                 &state,
-                operation,
-                OperationStatus::DispatchUnknown,
-                "dispatch_unknown",
-                Some("runtime_outcome_unknown"),
+                operation.operation_id,
                 "Runtime response was not received; retry only with the same idempotency key",
             )
             .await?;
