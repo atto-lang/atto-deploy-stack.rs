@@ -76,12 +76,50 @@ fn command_fingerprint<T: Serialize>(value: &T) -> Result<String, ApiError> {
 async fn record_intent(
     state: &AppState,
     intent: OperationIntent,
-) -> Result<OperationRecord, ApiError> {
+) -> Result<(OperationRecord, bool), ApiError> {
     let ledger = state.ledger.clone();
     let result = tokio::task::spawn_blocking(move || ledger.record_intent(&intent))
         .await
         .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?;
-    result.map(|(record, _duplicate)| record).map_err(ledger_failure)
+    result.map_err(ledger_failure)
+}
+
+async fn accepted_from_record(
+    operation: &OperationRecord,
+) -> Result<Option<OperationAccepted>, ApiError> {
+    if operation.status != OperationStatus::Accepted {
+        return Ok(None);
+    }
+    let operation_id = operation.runtime_operation_id.ok_or_else(|| {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "accepted operation is missing its runtime receipt".into(), false)
+    })?;
+    let accepted_at_unix_ms = operation.runtime_accepted_at_unix_ms.ok_or_else(|| {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "accepted operation is missing its runtime timestamp".into(), false)
+    })?;
+    Ok(Some(OperationAccepted {
+        api_version: API_VERSION,
+        operation_id,
+        accepted_at_unix_ms,
+        message: operation.runtime_message.clone().unwrap_or_else(|| "Runtime accepted the operation".into()),
+    }))
+}
+
+async fn record_runtime_acceptance(
+    state: &AppState,
+    operation_id: Uuid,
+    accepted: &OperationAccepted,
+) -> Result<(), ApiError> {
+    let ledger = state.ledger.clone();
+    let runtime_id = accepted.operation_id;
+    let accepted_at = accepted.accepted_at_unix_ms;
+    let message = accepted.message.clone();
+    tokio::task::spawn_blocking(move || {
+        ledger.accept_runtime_operation(operation_id, runtime_id, accepted_at, &message)
+    })
+    .await
+    .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?
+    .map(|_| ())
+    .map_err(ledger_failure)
 }
 
 async fn transition_pending(
