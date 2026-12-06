@@ -414,7 +414,10 @@ impl OperationLedger {
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
         if current.status != OperationStatus::Pending {
-            bail!("only pending operations may record an uncertain dispatch");
+            // A late timeout from a concurrent retry must never regress a
+            // receipt that another request has already committed.
+            tx.commit()?;
+            return Ok(current);
         }
         let now = now_ms()?;
         tx.execute(
@@ -431,6 +434,57 @@ impl OperationLedger {
         updated.updated_at_unix_ms = now;
         updated.failure_code = Some(reason_code.to_owned());
         Ok(updated)
+    }
+
+    /// Records a definitive runtime rejection, without allowing a late
+    /// response to overwrite an already accepted or converged operation.
+    pub fn record_runtime_rejection(
+        &self,
+        operation_id: Uuid,
+        reason_code: &str,
+        safe_summary: &str,
+    ) -> anyhow::Result<OperationRecord> {
+        validate_field("reason code", reason_code, 128)?;
+        validate_summary(safe_summary)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_operation(&tx, operation_id)?
+            .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
+        match current.status {
+            OperationStatus::Pending => {
+                let now = now_ms()?;
+                tx.execute(
+                    "UPDATE operations
+                     SET status='failed',updated_at_unix_ms=?1,failure_code=?2
+                     WHERE operation_id=?3",
+                    params![now as i64, reason_code, operation_id.to_string()],
+                )?;
+                insert_event(
+                    &tx,
+                    Some(operation_id),
+                    &current.principal,
+                    "operation.transition",
+                    &current.target,
+                    "rejected",
+                    Some(reason_code),
+                    None,
+                    None,
+                    safe_summary,
+                    now,
+                )?;
+                tx.commit()?;
+                let mut updated = current;
+                updated.status = OperationStatus::Failed;
+                updated.updated_at_unix_ms = now;
+                updated.failure_code = Some(reason_code.to_owned());
+                Ok(updated)
+            }
+            OperationStatus::Failed => {
+                tx.commit()?;
+                Ok(current)
+            }
+            _ => bail!("late runtime rejection conflicts with an already accepted operation"),
+        }
     }
 
     /// Adds a non-operation audit event. This API accepts only curated fields,
@@ -790,6 +844,35 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(version, SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn late_timeout_cannot_regress_a_recorded_runtime_acceptance() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
+        let runtime_id = Uuid::new_v4();
+        ledger
+            .accept_runtime_operation(record.operation_id, runtime_id, 1_800_000_000_000, "accepted")
+            .unwrap();
+        let after_late_timeout = ledger
+            .record_dispatch_unknown(
+                record.operation_id,
+                "runtime_outcome_unknown",
+                "Late timeout from concurrent retry",
+            )
+            .unwrap();
+        assert_eq!(after_late_timeout.status, OperationStatus::Accepted);
+        assert_eq!(after_late_timeout.runtime_operation_id, Some(runtime_id));
+        assert!(ledger
+            .record_runtime_rejection(
+                record.operation_id,
+                "runtime_http_409",
+                "Contradictory late rejection",
+            )
+            .is_err());
+        let unchanged = ledger.get_operation(record.operation_id).unwrap().unwrap();
+        assert_eq!(unchanged.status, OperationStatus::Accepted);
+        assert_eq!(unchanged.runtime_operation_id, Some(runtime_id));
     }
 
     #[test]
