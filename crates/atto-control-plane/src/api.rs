@@ -84,7 +84,7 @@ async fn record_intent(
     result.map_err(ledger_failure)
 }
 
-async fn accepted_from_record(
+fn accepted_from_record(
     operation: &OperationRecord,
 ) -> Result<Option<OperationAccepted>, ApiError> {
     if operation.status != OperationStatus::Accepted {
@@ -260,7 +260,7 @@ async fn scale_group(
     validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
-    let operation = record_intent(&state, OperationIntent {
+    let (operation, duplicate) = record_intent(&state, OperationIntent {
         idempotency_key: request.idempotency_key,
         kind: "scale_group".into(),
         target: format!("process:{process_id}/group:{group}"),
@@ -271,16 +271,27 @@ async fn scale_group(
         safe_summary: format!("Set group {group} desired replicas to {}", request.desired_replicas),
         correlation_id: None,
     }).await?;
+    if duplicate {
+        if let Some(accepted) = accepted_from_record(&operation)? {
+            return Ok(Json(accepted));
+        }
+        if operation.status == OperationStatus::Failed {
+            return Err(ApiError(StatusCode::CONFLICT, "operation already failed; use a new idempotency key for a new attempt".into(), false));
+        }
+    }
     match state.runtime.scale_group(&process, &group, &request).await {
         Ok(accepted) => {
-            transition_pending(&state, operation, OperationStatus::Accepted, "accepted", None,
-                "Runtime acknowledged the scale request").await?;
+            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
             Ok(Json(accepted))
         }
         Err(error) => {
-            transition_pending(&state, operation, OperationStatus::Failed, "failed",
-                Some("runtime_unavailable"),
-                "Runtime did not acknowledge the scale request",
+            transition_pending(
+                &state,
+                operation,
+                OperationStatus::DispatchUnknown,
+                "dispatch_unknown",
+                Some("runtime_outcome_unknown"),
+                "Runtime response was not received; retry only with the same idempotency key",
             )
             .await?;
             Err(runtime_failure(error))
@@ -300,7 +311,7 @@ async fn deploy(
     validate_resource_name(&request.version).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.replicas).map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
-    let operation = record_intent(&state, OperationIntent {
+    let (operation, duplicate) = record_intent(&state, OperationIntent {
         idempotency_key: request.idempotency_key,
         kind: "deploy".into(),
         target: format!(
@@ -315,16 +326,27 @@ async fn deploy(
         ),
         correlation_id: None,
     }).await?;
+    if duplicate {
+        if let Some(accepted) = accepted_from_record(&operation)? {
+            return Ok(Json(accepted));
+        }
+        if operation.status == OperationStatus::Failed {
+            return Err(ApiError(StatusCode::CONFLICT, "operation already failed; use a new idempotency key for a new attempt".into(), false));
+        }
+    }
     match state.runtime.deploy(&process, &request).await {
         Ok(accepted) => {
-            transition_pending(&state, operation, OperationStatus::Accepted, "accepted", None,
-                "Runtime acknowledged the deployment request").await?;
+            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
             Ok(Json(accepted))
         }
         Err(error) => {
-            transition_pending(&state, operation, OperationStatus::Failed, "failed",
-                Some("runtime_unavailable"),
-                "Runtime did not acknowledge the deployment request",
+            transition_pending(
+                &state,
+                operation,
+                OperationStatus::DispatchUnknown,
+                "dispatch_unknown",
+                Some("runtime_outcome_unknown"),
+                "Runtime response was not received; retry only with the same idempotency key",
             )
             .await?;
             Err(runtime_failure(error))
@@ -387,7 +409,7 @@ async fn restart_actor(
     }
     let process = target(&state, process_id).await?;
     let actor: ActorRef = request.actor.clone();
-    let operation = record_intent(&state, OperationIntent {
+    let (operation, duplicate) = record_intent(&state, OperationIntent {
         idempotency_key: request.idempotency_key,
         kind: "restart_actor".into(),
         target: format!("process:{process_id}/actor:{}/generation:{}", actor.id, actor.generation),
@@ -399,16 +421,27 @@ async fn restart_actor(
         ),
         correlation_id: None,
     }).await?;
+    if duplicate {
+        if let Some(accepted) = accepted_from_record(&operation)? {
+            return Ok(Json(accepted));
+        }
+        if operation.status == OperationStatus::Failed {
+            return Err(ApiError(StatusCode::CONFLICT, "operation already failed; use a new idempotency key for a new attempt".into(), false));
+        }
+    }
     match state.runtime.restart_actor(&process, &actor, &request).await {
         Ok(accepted) => {
-            transition_pending(&state, operation, OperationStatus::Accepted, "accepted", None,
-                "Runtime acknowledged the actor restart request").await?;
+            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
             Ok(Json(accepted))
         }
         Err(error) => {
-            transition_pending(&state, operation, OperationStatus::Failed, "failed",
-                Some("runtime_unavailable"),
-                "Runtime did not acknowledge the actor restart request",
+            transition_pending(
+                &state,
+                operation,
+                OperationStatus::DispatchUnknown,
+                "dispatch_unknown",
+                Some("runtime_outcome_unknown"),
+                "Runtime response was not received; retry only with the same idempotency key",
             )
             .await?;
             Err(runtime_failure(error))
