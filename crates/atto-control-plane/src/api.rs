@@ -191,14 +191,14 @@ async fn record_runtime_rejection(
 
 fn runtime_command_failure(error: RuntimeCommandError) -> ApiError {
     match &error {
-        RuntimeCommandError::Rejected { .. } => ApiError(
+        RuntimeCommandError::Rejected { status, .. } => ApiError(
             StatusCode::BAD_GATEWAY,
-            error.to_string(),
+            format!("runtime definitively rejected the command (HTTP {status})"),
             false,
         ),
         RuntimeCommandError::OutcomeUnknown(_) => ApiError(
             StatusCode::BAD_GATEWAY,
-            error.to_string(),
+            "runtime command outcome is unknown; retry with the same idempotency key".into(),
             true,
         ),
     }
