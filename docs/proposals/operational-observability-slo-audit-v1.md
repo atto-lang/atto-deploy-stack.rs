@@ -211,3 +211,20 @@ The runtime protocol now explicitly requires a durable receipt to be persisted b
 The ledger additionally rejects nil runtime operation IDs, zero acceptance timestamps, and timestamps outside SQLite's signed integer range. A regression test verifies that invalid receipts do not advance the operation.
 
 **Verification:** new classification and receipt validation tests have been committed. They remain **NOT_EXECUTED** until non-empty exact-head CI steps run. Runtime-side idempotency conformance across backend adapters remains **NOT_ESTABLISHED**.
+
+
+## Retry-concurrency hardening
+
+Late responses from simultaneous retries are handled monotonically:
+- A late timeout after acceptance is a no-op and cannot replace the accepted runtime receipt.
+- A late timeout after definitive rejection is a no-op and cannot replace its failure code.
+- Repeated definitive rejection of an already-failed operation is idempotent.
+- A contradictory definitive rejection after an operation was accepted/running/converged is surfaced as a ledger conflict; it never rewrites the accepted history.
+
+The regression suite now covers both accepted-vs-late-timeout and rejected-vs-late-timeout ordering, in addition to concurrent admission across independent SQLite connections.
+
+## Related hardening PR
+
+Repository PR #4, `Harden runtime transport, actor inspection, and Atto Console`, is a complementary branch based on `main`. It covers redirect refusal, duplicate process registration and fleet caps, bounded concurrent probes, actor-page validation, request body limits, response cache/security headers, and selected-process actor browsing. It edits several of the same API/runtime/UI files as this ledger branch, so it must be semantically stacked/reconciled against this branch before either change is merged; do not merge the two independent branches as if they were conflict-free.
+
+**Qualification remains blocked:** the latest ledger changes are committed, but no exact-head non-empty CI steps have been observed. Compilation, tests, Clippy, and formatting are still **NOT_EXECUTED**.
