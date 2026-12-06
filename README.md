@@ -29,6 +29,14 @@ The same control API is intended for the console, CLI, and SDKs. The web console
 
 This repository is being bootstrapped. The first milestone is the typed process-management contract and a usable local operator console. Distributed placement, rollout orchestration, durable desired state, and autoscaling follow only after runtime capabilities are specified and tested.
 
+## Local operation ledger
+
+The control plane opens a SQLite database at `ATTO_CONTROL_LEDGER_PATH` (default: `./var/atto-control.sqlite3`). The parent directory is created at startup. The ledger uses WAL mode and `synchronous=FULL`; use SQLite-aware backup tooling for live databases.
+
+Scale, deploy, and actor-restart requests are recorded before runtime dispatch. Idempotency keys are unique, and reuse for a different command is rejected. The append-only audit log is readable through the authenticated `GET /api/v1/audit/events` endpoint; operation records are readable through `GET /api/v1/operations/{operation_id}`. Audit reads currently use the same shared operator bearer token as the rest of the local MVP. The recorded principal is therefore `shared-token:local-operator`, not an individual identity. Per-user RBAC and identity-provider integration remain future work.
+
+A durable intent means the control plane recorded the requested action; it does not mean the runtime accepted it or that the system converged. Runtime acknowledgement is stored as a separate operation transition.
+
 ## Operations roadmap
 
 - [Architecture](docs/architecture.md)
