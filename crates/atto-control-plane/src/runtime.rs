@@ -44,7 +44,10 @@ impl RuntimeRegistry {
             .ok_or_else(|| anyhow!("cannot mutate a shared runtime registry"))?
             .get_mut();
         if targets.contains_key(&target.process_id.0) {
-            return Err(anyhow!("duplicate runtime process ID {}", target.process_id.0));
+            return Err(anyhow!(
+                "duplicate runtime process ID {}",
+                target.process_id.0
+            ));
         }
         targets.insert(target.process_id.0, target);
         Ok(())
@@ -80,7 +83,9 @@ impl HttpRuntimeClient {
     }
 
     fn endpoint(target: &RuntimeTarget, suffix: &str) -> anyhow::Result<Url> {
-        target.endpoint.join(&format!("__atto/control/v1/{suffix}"))
+        target
+            .endpoint
+            .join(&format!("__atto/control/v1/{suffix}"))
             .context("construct runtime control URL")
     }
 
@@ -89,9 +94,13 @@ impl HttpRuntimeClient {
         target: &RuntimeTarget,
         suffix: &str,
     ) -> anyhow::Result<T> {
-        let response = self.client.get(Self::endpoint(target, suffix)?)
+        let response = self
+            .client
+            .get(Self::endpoint(target, suffix)?)
             .bearer_auth(target.token.as_ref())
-            .send().await.context("connect to Atto runtime process")?;
+            .send()
+            .await
+            .context("connect to Atto runtime process")?;
         decode_response(response).await
     }
 
@@ -101,10 +110,14 @@ impl HttpRuntimeClient {
         suffix: &str,
         body: &B,
     ) -> anyhow::Result<T> {
-        let response = self.client.post(Self::endpoint(target, suffix)?)
+        let response = self
+            .client
+            .post(Self::endpoint(target, suffix)?)
             .bearer_auth(target.token.as_ref())
             .json(body)
-            .send().await.context("send command to Atto runtime process")?;
+            .send()
+            .await
+            .context("send command to Atto runtime process")?;
         decode_response(response).await
     }
 }
@@ -115,7 +128,8 @@ async fn decode_response<T: serde::de::DeserializeOwned>(
     let status = response.status();
     if !status.is_success() {
         let error = response.json::<RuntimeError>().await.ok();
-        let detail = error.map(|e| format!("{}: {}", e.code, e.message))
+        let detail = error
+            .map(|e| format!("{}: {}", e.code, e.message))
             .unwrap_or_else(|| format!("runtime returned HTTP {status}"));
         return Err(anyhow!(detail).context(if status.is_server_error() {
             "runtime rejected or failed the operation"
@@ -123,7 +137,10 @@ async fn decode_response<T: serde::de::DeserializeOwned>(
             "runtime rejected the request"
         }));
     }
-    response.json::<T>().await.context("decode runtime response")
+    response
+        .json::<T>()
+        .await
+        .context("decode runtime response")
 }
 
 #[async_trait]
@@ -136,12 +153,23 @@ pub trait RuntimeOperations: Send + Sync {
         limit: u16,
         sort: &str,
     ) -> anyhow::Result<ActorPage>;
-    async fn scale_group(&self, target: &RuntimeTarget, group: &str, request: &ScaleGroupRequest)
-        -> anyhow::Result<OperationAccepted>;
-    async fn deploy(&self, target: &RuntimeTarget, request: &DeployRequest)
-        -> anyhow::Result<OperationAccepted>;
-    async fn restart_actor(&self, target: &RuntimeTarget, actor: &ActorRef, request: &RestartActorRequest)
-        -> anyhow::Result<OperationAccepted>;
+    async fn scale_group(
+        &self,
+        target: &RuntimeTarget,
+        group: &str,
+        request: &ScaleGroupRequest,
+    ) -> anyhow::Result<OperationAccepted>;
+    async fn deploy(
+        &self,
+        target: &RuntimeTarget,
+        request: &DeployRequest,
+    ) -> anyhow::Result<OperationAccepted>;
+    async fn restart_actor(
+        &self,
+        target: &RuntimeTarget,
+        actor: &ActorRef,
+        request: &RestartActorRequest,
+    ) -> anyhow::Result<OperationAccepted>;
 }
 
 #[async_trait]
@@ -166,28 +194,44 @@ impl RuntimeOperations for HttpRuntimeClient {
                 query.append_pair("cursor", cursor);
             }
         }
-        let response = self.client.get(endpoint)
+        let response = self
+            .client
+            .get(endpoint)
             .bearer_auth(target.token.as_ref())
-            .send().await.context("list actors from Atto runtime process")?;
+            .send()
+            .await
+            .context("list actors from Atto runtime process")?;
         decode_response(response).await
     }
 
-    async fn scale_group(&self, target: &RuntimeTarget, group: &str, request: &ScaleGroupRequest)
-        -> anyhow::Result<OperationAccepted> {
-        self.post_json(target, &format!("groups/{group}/scale"), request).await
+    async fn scale_group(
+        &self,
+        target: &RuntimeTarget,
+        group: &str,
+        request: &ScaleGroupRequest,
+    ) -> anyhow::Result<OperationAccepted> {
+        self.post_json(target, &format!("groups/{group}/scale"), request)
+            .await
     }
 
-    async fn deploy(&self, target: &RuntimeTarget, request: &DeployRequest)
-        -> anyhow::Result<OperationAccepted> {
+    async fn deploy(
+        &self,
+        target: &RuntimeTarget,
+        request: &DeployRequest,
+    ) -> anyhow::Result<OperationAccepted> {
         self.post_json(target, "deployments", request).await
     }
 
-    async fn restart_actor(&self, target: &RuntimeTarget, actor: &ActorRef, request: &RestartActorRequest)
-        -> anyhow::Result<OperationAccepted> {
-        self.post_json(target, &format!("actors/{}/restart", actor.id), request).await
+    async fn restart_actor(
+        &self,
+        target: &RuntimeTarget,
+        actor: &ActorRef,
+        request: &RestartActorRequest,
+    ) -> anyhow::Result<OperationAccepted> {
+        self.post_json(target, &format!("actors/{}/restart", actor.id), request)
+            .await
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -199,11 +243,15 @@ mod tests {
         let endpoint = Url::parse("http://127.0.0.1:7444/").unwrap();
         let mut registry = RuntimeRegistry::default();
 
-        assert!(registry.insert(RuntimeTarget::new(
-            process_id,
-            endpoint.clone(),
-            "runtime-secret-one".to_owned(),
-        )).is_ok());
+        assert!(
+            registry
+                .insert(RuntimeTarget::new(
+                    process_id,
+                    endpoint.clone(),
+                    "runtime-secret-one".to_owned(),
+                ))
+                .is_ok()
+        );
 
         let duplicate = registry.insert(RuntimeTarget::new(
             process_id,
@@ -218,11 +266,13 @@ mod tests {
         let process_id = Uuid::new_v4();
         let endpoint = Url::parse("http://127.0.0.1:7444/").unwrap();
         let mut registry = RuntimeRegistry::default();
-        registry.insert(RuntimeTarget::new(
-            process_id,
-            endpoint.clone(),
-            "runtime-secret".to_owned(),
-        )).unwrap();
+        registry
+            .insert(RuntimeTarget::new(
+                process_id,
+                endpoint.clone(),
+                "runtime-secret".to_owned(),
+            ))
+            .unwrap();
 
         let target = registry.get(process_id).await.unwrap();
         assert_eq!(target.process_id.0, process_id);
