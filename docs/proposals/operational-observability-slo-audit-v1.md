@@ -161,3 +161,16 @@ Protocol and API:
 ## Evidence status
 
 This document defines proposed contracts and acceptance criteria only. Runtime implementation, cross-backend conformance, formal verification, performance measurement, and CI execution are **NOT_EXECUTED** for this proposal.
+
+
+## Implementation checkpoint
+
+The draft branch now contains an initial executable slice for delivery slice 2:
+- SQLite operation intent records and operation status transitions.
+- Transactional intent + audit event writes and transactional state transition + audit event writes.
+- Fail-closed mutation ordering for scale, deploy, and actor-restart control-plane handlers.
+- Authenticated operation lookup and bounded audit event reads.
+
+This does not complete the entire operational ledger feature. In particular, reconciliation/convergence events from runtime snapshots are not yet connected; the local shared bearer token is not per-user identity; retention/export and tamper-evident external anchoring are not implemented.
+
+**Evidence classification:** implementation committed, but compilation, tests, Clippy, CI on the latest exact head, runtime integration, performance measurement, and formal verification are **NOT_EXECUTED**. An earlier CI run was cancelled before any steps executed and is not evidence of a pass.
