@@ -57,11 +57,11 @@ impl RuntimeRegistry {
     }
 }
 
-#[derive(Debug)]
 fn is_definitive_command_rejection(status: reqwest::StatusCode) -> bool {
     status.is_client_error()
 }
 
+#[derive(Debug)]
 pub enum RuntimeCommandError {
     Rejected { status: reqwest::StatusCode, code: String, message: String },
     OutcomeUnknown(anyhow::Error),
