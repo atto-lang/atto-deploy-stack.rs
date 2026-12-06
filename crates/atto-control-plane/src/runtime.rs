@@ -187,3 +187,46 @@ impl RuntimeOperations for HttpRuntimeClient {
         self.post_json(target, &format!("actors/{}/restart", actor.id), request).await
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_rejects_duplicate_process_identity() {
+        let process_id = Uuid::new_v4();
+        let endpoint = Url::parse("http://127.0.0.1:7444/").unwrap();
+        let mut registry = RuntimeRegistry::default();
+
+        assert!(registry.insert(RuntimeTarget::new(
+            process_id,
+            endpoint.clone(),
+            "runtime-secret-one".to_owned(),
+        )).is_ok());
+
+        let duplicate = registry.insert(RuntimeTarget::new(
+            process_id,
+            endpoint,
+            "runtime-secret-two".to_owned(),
+        ));
+        assert!(duplicate.is_err());
+    }
+
+    #[tokio::test]
+    async fn registry_returns_only_the_registered_target() {
+        let process_id = Uuid::new_v4();
+        let endpoint = Url::parse("http://127.0.0.1:7444/").unwrap();
+        let mut registry = RuntimeRegistry::default();
+        registry.insert(RuntimeTarget::new(
+            process_id,
+            endpoint.clone(),
+            "runtime-secret".to_owned(),
+        )).unwrap();
+
+        let target = registry.get(process_id).await.unwrap();
+        assert_eq!(target.process_id.0, process_id);
+        assert_eq!(target.endpoint, endpoint);
+        assert_eq!(registry.list().await.len(), 1);
+    }
+}
