@@ -450,7 +450,7 @@ impl OperationLedger {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
-        match current.status {
+        match &current.status {
             OperationStatus::Pending => {
                 let now = now_ms()?;
                 tx.execute(
