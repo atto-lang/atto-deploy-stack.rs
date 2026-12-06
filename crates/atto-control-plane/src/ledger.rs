@@ -563,4 +563,15 @@ mod tests {
         assert!(ledger.append_audit("operator:test", "config.changed", "service-a", "recorded", None, None, None, &"x".repeat(MAX_SUMMARY_BYTES + 1)).is_err());
         assert!(ledger.append_audit("operator:test", "config.changed", "service-a", "recorded", None, None, None, "bad\nsummary").is_err());
     }
+
+    #[test]
+    fn audit_rows_are_append_only_at_the_database_boundary() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        ledger.append_audit("operator:test", "config.changed", "service-a", "recorded", None, None, None, "safe summary").unwrap();
+        let connection = ledger.lock().unwrap();
+        assert!(connection.execute("UPDATE audit_events SET decision='tampered' WHERE sequence=1", []).is_err());
+        assert!(connection.execute("DELETE FROM audit_events WHERE sequence=1", []).is_err());
+        let count: i64 = connection.query_row("SELECT COUNT(*) FROM audit_events", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
 }
