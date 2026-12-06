@@ -198,3 +198,16 @@ The initial console now renders the actor pages returned by the bounded runtime 
 The exact source blobs for the workspace, both crates, the runtime client, HTTP API, configuration, ledger, UI source, and static console asset were mirrored into local-only test branches in three separate CI workspaces: `file-tunnel-test/atto-ci`, `scintilla-run-test/atto-ci`, and `zed-pkg-test/atto-ci`. All 13 source/configuration blob SHAs were read back from all three branches and matched the source branch exactly. The carriers contain no source-repository checkout, cross-organization token, secrets, or private remote access from Actions.
 
 The `file-tunnel-test` and `scintilla-run-test` qualification workflows returned completed-failure jobs with empty step arrays; one carrier's job logs were unavailable. The `zed-pkg-test` carrier PR #37 has no associated workflow run. All three are **NOT_EXECUTED** under the CI evidence policy. No compile, test, Clippy, or formatting pass is claimed. The carrier PR is a temporary **DO NOT MERGE** qualification branch, not a product contribution.
+
+
+## Runtime rejection versus uncertain outcome hardening
+
+The runtime HTTP client now distinguishes:
+- **Definitive rejection:** an HTTP 4xx response. The control-plane operation transitions to terminal `failed`, and a repeat of the same idempotency key returns conflict rather than silently dispatching again.
+- **Outcome unknown:** transport failure/timeout, HTTP 5xx, or a success response whose operation receipt cannot be decoded. The operation remains pending and the same idempotency key is used for retry.
+
+The runtime protocol now explicitly requires a durable receipt to be persisted before side effects, duplicate keys with identical commands to return the original receipt, and key reuse for a different command to be rejected without effects. This is a runtime-side conformance requirement; it is not yet proven across all Atto backends.
+
+The ledger additionally rejects nil runtime operation IDs, zero acceptance timestamps, and timestamps outside SQLite's signed integer range. A regression test verifies that invalid receipts do not advance the operation.
+
+**Verification:** new classification and receipt validation tests have been committed. They remain **NOT_EXECUTED** until non-empty exact-head CI steps run. Runtime-side idempotency conformance across backend adapters remains **NOT_ESTABLISHED**.
