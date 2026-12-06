@@ -399,6 +399,64 @@ mod tests {
         assert!(validate_api_version(API_VERSION + 1).is_err());
     }
 
+    fn sample_process_snapshot(
+        process_id: Uuid,
+        process_generation: Uuid,
+    ) -> ProcessSnapshot {
+        ProcessSnapshot {
+            api_version: API_VERSION,
+            process_id: ProcessId(process_id),
+            process_generation,
+            runtime_version: "test-runtime".to_owned(),
+            sampled_at_unix_ms: 1,
+            uptime_ms: 1,
+            actor_count: 0,
+            running_actor_count: 0,
+            suspended_actor_count: 0,
+            memory: atto_control_protocol::ProcessMemory {
+                rss_bytes: 0,
+                heap_used_bytes: 0,
+                heap_reserved_bytes: 0,
+                allocated_total_bytes: 0,
+                freed_total_bytes: 0,
+                native_bytes: 0,
+                stack_bytes: 0,
+                mailbox_bytes: 0,
+                unattributed_bytes: 0,
+            },
+            cpu: atto_control_protocol::ProcessCpu {
+                user_time_ns: 0,
+                system_time_ns: 0,
+                utilization_percent: None,
+            },
+            groups: Vec::new(),
+            accounting_consistent: true,
+        }
+    }
+
+    #[test]
+    fn process_snapshots_require_a_non_nil_process_generation() {
+        let process_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            process_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        assert!(validate_snapshot(&target, sample_process_snapshot(process_id, Uuid::nil())).is_err());
+        assert!(validate_snapshot(&target, sample_process_snapshot(process_id, Uuid::new_v4())).is_ok());
+    }
+
+    #[test]
+    fn process_snapshots_must_match_the_registered_process_identity() {
+        let process_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            process_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        assert!(validate_snapshot(&target, sample_process_snapshot(Uuid::new_v4(), Uuid::new_v4())).is_err());
+    }
+
     #[test]
     fn actor_pages_must_belong_to_the_requested_process() {
         let expected_id = Uuid::new_v4();
