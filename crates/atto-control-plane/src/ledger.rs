@@ -223,7 +223,7 @@ impl OperationLedger {
         intent: &OperationIntent,
     ) -> anyhow::Result<(OperationRecord, bool)> {
         validate_field("kind", &intent.kind, 128)?;
-        validate_field("target", &intent.target, 256)?;
+        validate_field("target", &intent.target, 512)?;
         validate_field("principal", &intent.principal, 256)?;
         validate_field("request fingerprint", &intent.request_fingerprint, 128)?;
         validate_summary(&intent.safe_summary)?;
