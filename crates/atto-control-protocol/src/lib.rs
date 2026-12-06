@@ -131,6 +131,8 @@ pub struct ProcessSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ActorPage {
     pub api_version: u16,
+    /// Process identity prevents a misrouted adapter response from being attributed to another process.
+    pub process_id: ProcessId,
     pub sampled_at_unix_ms: u64,
     pub actors: Vec<ActorSnapshot>,
     pub next_cursor: Option<String>,
