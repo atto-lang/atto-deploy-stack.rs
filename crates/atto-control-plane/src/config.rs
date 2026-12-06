@@ -38,6 +38,9 @@ impl Config {
         if runtime_token.len() < 32 {
             bail!("ATTO_RUNTIME_TOKEN must contain at least 32 bytes");
         }
+        if operator_token == runtime_token {
+            bail!("ATTO_CONTROL_TOKEN and ATTO_RUNTIME_TOKEN must be different credentials");
+        }
 
         let mut registry = RuntimeRegistry::default();
         if let Ok(raw) = std::env::var("ATTO_RUNTIME_ENDPOINTS") {
