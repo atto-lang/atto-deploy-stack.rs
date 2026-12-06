@@ -45,6 +45,14 @@ mod tests {
         let unauthorized = app.clone().oneshot(Request::new(Body::empty())).await.unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
+        let mut wrong_token = Request::new(Body::empty());
+        wrong_token.headers_mut().insert(
+            AUTHORIZATION,
+            "Bearer a sufficiently long wrong token".parse().unwrap(),
+        );
+        let rejected = app.clone().oneshot(wrong_token).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+
         let mut request = Request::new(Body::empty());
         request.headers_mut().insert(
             AUTHORIZATION,
