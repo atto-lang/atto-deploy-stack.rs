@@ -187,3 +187,19 @@ The schema advances additively from v1 to v2, adding nullable runtime receipt co
 This is still not a distributed transaction between the control-plane SQLite database and the runtime. A runtime that does not correctly implement idempotency can still duplicate effects; cross-process runtime-side deduplication must be qualified before production use.
 
 **Evidence status remains:** implementation committed; compile, test, Clippy and exact-head CI results are pending. No execution claim is made until actual steps complete.
+
+
+## Console implementation checkpoint
+
+The initial console now renders the actor pages returned by the bounded runtime API rather than trying to read actors out of a process summary. It also renders group-level scale controls, operation records, and audit history. The control-plane operation ID is shown alongside the runtime operation ID where the runtime has acknowledged the command. The UI still uses the local shared bearer token; it is not a per-user identity or RBAC implementation.
+
+## Hosted qualification attempts
+
+The exact source blobs for the workspace, both crates, the runtime client, HTTP API, configuration, ledger, UI source, and static console asset were mirrored into local-only test branches in three separate CI workspaces:
+- `file-tunnel-test/atto-ci`
+- `scintilla-run-test/atto-ci`
+- `zed-pkg-test/atto-ci`
+
+The mirrored Rust/configuration source blob SHAs were read back and matched the source branch exactly. The carriers contain no source-repository checkout, cross-organization token, secrets, or private remote access from Actions.
+
+All three qualification attempts returned no executed job steps; job step arrays were empty and job logs were unavailable. These are **NOT_EXECUTED** results under the CI evidence policy. No compile, test, Clippy, or formatting pass is claimed. The carrier PR in `zed-pkg-test/atto-ci#37` is a temporary **DO NOT MERGE** qualification branch, not a product contribution.
