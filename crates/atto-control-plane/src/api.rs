@@ -54,6 +54,16 @@ fn runtime_failure(error: anyhow::Error) -> ApiError {
     ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}"), true)
 }
 
+fn validate_snapshot(target: &RuntimeTarget, snapshot: ProcessSnapshot) -> Result<ProcessSnapshot, String> {
+    if snapshot.api_version != API_VERSION {
+        return Err("runtime returned an unsupported snapshot API version".into());
+    }
+    if snapshot.process_id != target.process_id {
+        return Err("runtime process identity does not match its registered endpoint".into());
+    }
+    Ok(snapshot)
+}
+
 #[derive(Serialize)]
 struct ProcessListEntry {
     process_id: ProcessId,
@@ -65,13 +75,20 @@ async fn list_processes(State(state): State<AppState>) -> Json<Vec<ProcessListEn
     let mut result = Vec::new();
     for process in state.registry.list().await {
         match state.runtime.snapshot(&process).await {
-            Ok(snapshot) => result.push(ProcessListEntry {
-                process_id: process.process_id,
-                snapshot: Some(snapshot),
-                error: None,
-            }),
+            Ok(snapshot) => match validate_snapshot(&process, snapshot) {
+                Ok(snapshot) => result.push(ProcessListEntry {
+                    process_id: process.process_id.clone(),
+                    snapshot: Some(snapshot),
+                    error: None,
+                }),
+                Err(error) => result.push(ProcessListEntry {
+                    process_id: process.process_id.clone(),
+                    snapshot: None,
+                    error: Some(error),
+                }),
+            },
             Err(error) => result.push(ProcessListEntry {
-                process_id: process.process_id,
+                process_id: process.process_id.clone(),
                 snapshot: None,
                 error: Some(format!("{error:#}")),
             }),
@@ -86,6 +103,8 @@ async fn process_snapshot(
 ) -> Result<Json<ProcessSnapshot>, ApiError> {
     let process = target(&state, process_id).await?;
     let snapshot = state.runtime.snapshot(&process).await.map_err(runtime_failure)?;
+    let snapshot = validate_snapshot(&process, snapshot)
+        .map_err(|message| ApiError(StatusCode::BAD_GATEWAY, message, false))?;
     Ok(Json(snapshot))
 }
 
@@ -115,7 +134,10 @@ async fn process_actors(
     let process = target(&state, process_id).await?;
     let page = state.runtime.actors(&process, query.cursor.as_deref(), limit, sort)
         .await.map_err(runtime_failure)?;
-    if page.api_version != API_VERSION || page.actors.len() > usize::from(limit) {
+    if page.api_version != API_VERSION
+        || page.actors.len() > usize::from(limit)
+        || page.next_cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024)
+    {
         return Err(ApiError(StatusCode::BAD_GATEWAY, "runtime returned an invalid actor page".into(), false));
     }
     Ok(Json(page))
