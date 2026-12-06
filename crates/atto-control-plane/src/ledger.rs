@@ -311,6 +311,7 @@ impl OperationLedger {
 
     /// Adds a non-operation audit event. This API accepts only curated fields,
     /// not arbitrary JSON or headers that could contain credentials.
+    #[allow(clippy::too_many_arguments)]
     pub fn append_audit(
         &self,
         principal: &str,
@@ -401,6 +402,7 @@ fn now_ms() -> anyhow::Result<u64> {
     u64::try_from(duration.as_millis()).context("timestamp overflow")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_event(
     tx: &Connection,
     operation_id: Option<Uuid>,
