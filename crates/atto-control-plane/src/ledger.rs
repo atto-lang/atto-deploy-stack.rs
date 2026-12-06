@@ -345,7 +345,7 @@ impl OperationLedger {
         let tx = connection.transaction()?;
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
-        if !matches!(current.status, OperationStatus::Pending | OperationStatus::DispatchUnknown) {
+        if !matches!(current.status, OperationStatus::Pending) {
             if current.runtime_operation_id == Some(runtime_operation_id) {
                 tx.commit()?;
                 return Ok(current);
