@@ -174,3 +174,16 @@ The draft branch now contains an initial executable slice for delivery slice 2:
 This does not complete the entire operational ledger feature. In particular, reconciliation/convergence events from runtime snapshots are not yet connected; the local shared bearer token is not per-user identity; retention/export and tamper-evident external anchoring are not implemented.
 
 **Evidence classification:** implementation committed, but compilation, tests, Clippy, CI on the latest exact head, runtime integration, performance measurement, and formal verification are **NOT_EXECUTED**. An earlier CI run was cancelled before any steps executed and is not evidence of a pass.
+
+
+## Retry and runtime receipt hardening checkpoint
+
+The ledger now stores the runtime operation ID, runtime acceptance timestamp, and a bounded generic receipt message separately from the control-plane operation ID. This lets clients correlate control-plane audit history with runtime operation history.
+
+A transport error or timeout is recorded as an **unknown dispatch outcome**, not a false failure. The operation remains pending with its original idempotency key. Retrying the same command resends the same key to the runtime, whose protocol contract requires returning the original result for duplicate keys. Once the runtime receipt is obtained, it is transactionally persisted; subsequent API retries return the stored receipt without dispatching again.
+
+The schema advances additively from v1 to v2, adding nullable runtime receipt columns while preserving existing operation rows. Tests cover v1 migration and retry recovery after an ambiguous dispatch.
+
+This is still not a distributed transaction between the control-plane SQLite database and the runtime. A runtime that does not correctly implement idempotency can still duplicate effects; cross-process runtime-side deduplication must be qualified before production use.
+
+**Evidence status remains:** implementation committed; compile, test, Clippy and exact-head CI results are pending. No execution claim is made until actual steps complete.
