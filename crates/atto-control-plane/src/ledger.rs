@@ -677,6 +677,52 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_dispatch_can_retry_and_persist_runtime_receipt() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("operations.sqlite");
+        let key = Uuid::new_v4();
+        let operation_id;
+        let runtime_id = Uuid::new_v4();
+        {
+            let ledger = OperationLedger::open(&path).unwrap();
+            let (record, duplicate) = ledger.record_intent(&intent(key)).unwrap();
+            assert!(!duplicate);
+            operation_id = record.operation_id;
+            let unknown = ledger
+                .record_dispatch_unknown(
+                    operation_id,
+                    "runtime_outcome_unknown",
+                    "Runtime response was lost; retry with the same idempotency key",
+                )
+                .unwrap();
+            assert_eq!(unknown.status, OperationStatus::Pending);
+            assert_eq!(unknown.failure_code.as_deref(), Some("runtime_outcome_unknown"));
+            let accepted = ledger
+                .accept_runtime_operation(
+                    operation_id,
+                    runtime_id,
+                    1_800_000_000_000,
+                    "Runtime accepted the original idempotent command",
+                )
+                .unwrap();
+            assert_eq!(accepted.status, OperationStatus::Accepted);
+            assert_eq!(accepted.runtime_operation_id, Some(runtime_id));
+        }
+        {
+            let ledger = OperationLedger::open(&path).unwrap();
+            let (record, duplicate) = ledger.record_intent(&intent(key)).unwrap();
+            assert!(duplicate);
+            assert_eq!(record.operation_id, operation_id);
+            assert_eq!(record.runtime_operation_id, Some(runtime_id));
+            assert_eq!(record.status, OperationStatus::Accepted);
+            assert_eq!(
+                record.runtime_accepted_at_unix_ms,
+                Some(1_800_000_000_000)
+            );
+        }
+    }
+
+    #[test]
     fn idempotency_key_cannot_be_reused_for_different_command() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let key = Uuid::new_v4();
