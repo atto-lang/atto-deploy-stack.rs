@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const MAX_SUMMARY_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,6 +27,7 @@ pub enum OperationStatus {
     Running,
     Converged,
     Failed,
+    DispatchUnknown,
 }
 
 impl OperationStatus {
@@ -37,6 +38,7 @@ impl OperationStatus {
             Self::Running => "running",
             Self::Converged => "converged",
             Self::Failed => "failed",
+            Self::DispatchUnknown => "dispatch_unknown",
         }
     }
 
@@ -47,6 +49,7 @@ impl OperationStatus {
             "running" => Ok(Self::Running),
             "converged" => Ok(Self::Converged),
             "failed" => Ok(Self::Failed),
+            "dispatch_unknown" => Ok(Self::DispatchUnknown),
             other => bail!("unknown operation status: {other}"),
         }
     }
@@ -56,11 +59,14 @@ impl OperationStatus {
             (self, next),
             (Self::Pending, Self::Accepted)
                 | (Self::Pending, Self::Failed)
+                | (Self::Pending, Self::DispatchUnknown)
                 | (Self::Accepted, Self::Running)
                 | (Self::Accepted, Self::Converged)
                 | (Self::Accepted, Self::Failed)
                 | (Self::Running, Self::Converged)
                 | (Self::Running, Self::Failed)
+                | (Self::DispatchUnknown, Self::Accepted)
+                | (Self::DispatchUnknown, Self::Failed)
         )
     }
 }
@@ -77,6 +83,9 @@ pub struct OperationRecord {
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
     pub failure_code: Option<String>,
+    pub runtime_operation_id: Option<Uuid>,
+    pub runtime_accepted_at_unix_ms: Option<u64>,
+    pub runtime_message: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,10 +158,13 @@ impl OperationLedger {
                 principal TEXT NOT NULL,
                 request_fingerprint TEXT NOT NULL,
                 status TEXT NOT NULL CHECK(status IN
-                    ('pending','accepted','running','converged','failed')),
+                    ('pending','accepted','running','converged','failed','dispatch_unknown')),
                 created_at_unix_ms INTEGER NOT NULL,
                 updated_at_unix_ms INTEGER NOT NULL,
-                failure_code TEXT
+                failure_code TEXT,
+                runtime_operation_id TEXT,
+                runtime_accepted_at_unix_ms INTEGER,
+                runtime_message TEXT
             );
             CREATE TABLE IF NOT EXISTS audit_events (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -179,13 +191,21 @@ impl OperationLedger {
                 BEFORE DELETE ON audit_events
                 BEGIN SELECT RAISE(ABORT, 'audit_events is append-only'); END;"
         )?;
+        ensure_column(&connection, "operations", "runtime_operation_id", "TEXT")?;
+        ensure_column(&connection, "operations", "runtime_accepted_at_unix_ms", "INTEGER")?;
+        ensure_column(&connection, "operations", "runtime_message", "TEXT")?;
         let version: Option<String> = connection.query_row(
             "SELECT value FROM ledger_meta WHERE key='schema_version'",
             [],
             |row| row.get(0),
         ).optional()?;
         match version {
-            Some(value) if value.parse::<i64>()? == SCHEMA_VERSION => {}
+            Some(value) if value.parse::<i64>()? <= SCHEMA_VERSION => {
+                connection.execute(
+                    "UPDATE ledger_meta SET value=?1 WHERE key='schema_version'",
+                    [SCHEMA_VERSION.to_string()],
+                )?;
+            }
             Some(value) => bail!("unsupported ledger schema version {value}"),
             None => {
                 connection.execute(
@@ -221,7 +241,8 @@ impl OperationLedger {
         let tx = connection.transaction()?;
         let existing: Option<OperationRecord> = tx.query_row(
             "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
-                    status,created_at_unix_ms,updated_at_unix_ms,failure_code
+                    status,created_at_unix_ms,updated_at_unix_ms,failure_code,
+                    runtime_operation_id,runtime_accepted_at_unix_ms,runtime_message
              FROM operations WHERE idempotency_key=?1",
             [intent.idempotency_key.to_string()],
             row_to_operation,
@@ -243,8 +264,9 @@ impl OperationLedger {
         let operation_id = Uuid::new_v4();
         tx.execute(
             "INSERT INTO operations(operation_id,idempotency_key,kind,target,principal,
-                request_fingerprint,status,created_at_unix_ms,updated_at_unix_ms)
-             VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?7)",
+                request_fingerprint,status,created_at_unix_ms,updated_at_unix_ms,
+                runtime_operation_id,runtime_accepted_at_unix_ms,runtime_message)
+             VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?7,NULL,NULL,NULL)",
             params![
                 operation_id.to_string(), intent.idempotency_key.to_string(),
                 intent.kind, intent.target, intent.principal, intent.request_fingerprint,
@@ -269,6 +291,9 @@ impl OperationLedger {
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
             failure_code: None,
+            runtime_operation_id: None,
+            runtime_accepted_at_unix_ms: None,
+            runtime_message: None,
         }, false))
     }
 
@@ -351,7 +376,8 @@ impl OperationLedger {
         let connection = self.lock()?;
         connection.query_row(
             "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
-                    status,created_at_unix_ms,updated_at_unix_ms,failure_code
+                    status,created_at_unix_ms,updated_at_unix_ms,failure_code,
+                    runtime_operation_id,runtime_accepted_at_unix_ms,runtime_message
              FROM operations WHERE operation_id=?1",
             [operation_id.to_string()],
             row_to_operation,
@@ -387,6 +413,24 @@ impl OperationLedger {
         let next_cursor = if has_more { events.last().map(|event| event.sequence) } else { None };
         Ok(AuditPage { events, next_cursor })
     }
+}
+
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    declaration: &str,
+) -> anyhow::Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|existing| existing == column) {
+        connection.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+        ))?;
+    }
+    Ok(())
 }
 
 fn validate_field(name: &str, value: &str, max: usize) -> anyhow::Result<()> {
@@ -468,6 +512,11 @@ fn row_to_operation(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord
         created_at_unix_ms: created_at as u64,
         updated_at_unix_ms: updated_at as u64,
         failure_code: row.get(9)?,
+        runtime_operation_id: row.get::<_, Option<String>>(10)?
+            .map(|value| Uuid::parse_str(&value).map_err(to_sql_error))
+            .transpose()?,
+        runtime_accepted_at_unix_ms: row.get::<_, Option<i64>>(11)?.map(|value| value as u64),
+        runtime_message: row.get(12)?,
     })
 }
 
