@@ -28,7 +28,6 @@ pub async fn require_bearer(
 mod tests {
     use super::*;
     use axum::{Router, body::Body, middleware, routing::get};
-    use http_body_util::BodyExt;
     use std::sync::Arc;
     use tower::ServiceExt;
 
@@ -53,6 +52,5 @@ mod tests {
         );
         let accepted = app.oneshot(request).await.unwrap();
         assert_eq!(accepted.status(), StatusCode::OK);
-        let _ = accepted.into_body().collect().await.unwrap();
     }
 }
