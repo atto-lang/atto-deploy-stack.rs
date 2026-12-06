@@ -263,7 +263,7 @@ async fn deploy(
     validate_memory_limit(request.memory_limit_bytes_per_actor)
         .map_err(|e| bad_request(e.to_string()))?;
     if matches!(
-        request.state_model,
+        &request.state_model,
         atto_control_protocol::GroupStateModel::Singleton
             | atto_control_protocol::GroupStateModel::StatefulUnmanaged
     ) && request.replicas != 1
