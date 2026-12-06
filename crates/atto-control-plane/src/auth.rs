@@ -46,6 +46,7 @@ mod tests {
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
         let mut wrong_token = Request::new(Body::empty());
+        *wrong_token.uri_mut() = "/api".parse().unwrap();
         wrong_token.headers_mut().insert(
             AUTHORIZATION,
             "Bearer a sufficiently long wrong token".parse().unwrap(),
@@ -54,6 +55,7 @@ mod tests {
         assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
 
         let mut request = Request::new(Body::empty());
+        *request.uri_mut() = "/api".parse().unwrap();
         request.headers_mut().insert(
             AUTHORIZATION,
             "Bearer a sufficiently long test token".parse().unwrap(),
