@@ -50,7 +50,7 @@ async fn harden_api_response(mut response: Response) -> Response {
         axum::http::HeaderValue::from_static("no-store"),
     );
     response.headers_mut().insert(
-        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderName::from_static("x-content-type-options"),
         axum::http::HeaderValue::from_static("nosniff"),
     );
     response
