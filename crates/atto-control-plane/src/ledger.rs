@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, anyhow, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -232,7 +232,7 @@ impl OperationLedger {
         }
 
         let mut connection = self.lock()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<OperationRecord> = tx.query_row(
             "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
                     status,created_at_unix_ms,updated_at_unix_ms,failure_code,
@@ -306,7 +306,7 @@ impl OperationLedger {
         }
         validate_summary(safe_summary)?;
         let mut connection = self.lock()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
         if !current.status.allows(&next) {
@@ -342,7 +342,7 @@ impl OperationLedger {
     ) -> anyhow::Result<OperationRecord> {
         validate_summary(message)?;
         let mut connection = self.lock()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
         if !matches!(&current.status, OperationStatus::Pending) {
@@ -402,7 +402,7 @@ impl OperationLedger {
         validate_field("reason code", reason_code, 128)?;
         validate_summary(safe_summary)?;
         let mut connection = self.lock()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
         if current.status != OperationStatus::Pending {
@@ -782,6 +782,40 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(version, SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn concurrent_connections_admit_one_intent_for_one_idempotency_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("concurrent.sqlite");
+        let first = std::sync::Arc::new(OperationLedger::open(&path).unwrap());
+        let second = std::sync::Arc::new(OperationLedger::open(&path).unwrap());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let key = Uuid::new_v4();
+
+        let first_thread = {
+            let ledger = first.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                ledger.record_intent(&intent(key)).unwrap()
+            })
+        };
+        let second_thread = {
+            let ledger = second.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                ledger.record_intent(&intent(key)).unwrap()
+            })
+        };
+
+        let (first_record, first_duplicate) = first_thread.join().unwrap();
+        let (second_record, second_duplicate) = second_thread.join().unwrap();
+        assert_ne!(first_duplicate, second_duplicate);
+        assert_eq!(first_record.operation_id, second_record.operation_id);
+        let audit = first.list_audit(None, 10).unwrap();
+        assert_eq!(audit.events.len(), 1);
     }
 
     #[test]
