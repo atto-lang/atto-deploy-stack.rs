@@ -847,6 +847,43 @@ mod tests {
     }
 
     #[test]
+    fn repeated_definitive_rejection_is_idempotent_and_terminal() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
+        let first = ledger
+            .record_runtime_rejection(
+                record.operation_id,
+                "runtime_http_422",
+                "Runtime rejected invalid deployment parameters",
+            )
+            .unwrap();
+        assert_eq!(first.status, OperationStatus::Failed);
+        assert_eq!(first.failure_code.as_deref(), Some("runtime_http_422"));
+
+        let second = ledger
+            .record_runtime_rejection(
+                record.operation_id,
+                "runtime_http_422",
+                "Repeated rejection response",
+            )
+            .unwrap();
+        assert_eq!(second.status, OperationStatus::Failed);
+
+        let after_timeout = ledger
+            .record_dispatch_unknown(
+                record.operation_id,
+                "runtime_outcome_unknown",
+                "Late timeout after definitive rejection",
+            )
+            .unwrap();
+        assert_eq!(after_timeout.status, OperationStatus::Failed);
+        assert_eq!(after_timeout.failure_code.as_deref(), Some("runtime_http_422"));
+
+        let audit = ledger.list_audit(None, 10).unwrap();
+        assert_eq!(audit.events.len(), 2);
+    }
+
+    #[test]
     fn late_timeout_cannot_regress_a_recorded_runtime_acceptance() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
