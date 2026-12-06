@@ -195,11 +195,6 @@ The initial console now renders the actor pages returned by the bounded runtime 
 
 ## Hosted qualification attempts
 
-The exact source blobs for the workspace, both crates, the runtime client, HTTP API, configuration, ledger, UI source, and static console asset were mirrored into local-only test branches in three separate CI workspaces:
-- `file-tunnel-test/atto-ci`
-- `scintilla-run-test/atto-ci`
-- `zed-pkg-test/atto-ci`
+The exact source blobs for the workspace, both crates, the runtime client, HTTP API, configuration, ledger, UI source, and static console asset were mirrored into local-only test branches in three separate CI workspaces: `file-tunnel-test/atto-ci`, `scintilla-run-test/atto-ci`, and `zed-pkg-test/atto-ci`. All 13 source/configuration blob SHAs were read back from all three branches and matched the source branch exactly. The carriers contain no source-repository checkout, cross-organization token, secrets, or private remote access from Actions.
 
-The mirrored Rust/configuration source blob SHAs were read back and matched the source branch exactly. The carriers contain no source-repository checkout, cross-organization token, secrets, or private remote access from Actions.
-
-All three qualification attempts returned no executed job steps; job step arrays were empty and job logs were unavailable. These are **NOT_EXECUTED** results under the CI evidence policy. No compile, test, Clippy, or formatting pass is claimed. The carrier PR in `zed-pkg-test/atto-ci#37` is a temporary **DO NOT MERGE** qualification branch, not a product contribution.
+The `file-tunnel-test` and `scintilla-run-test` qualification workflows returned completed-failure jobs with empty step arrays; one carrier's job logs were unavailable. The `zed-pkg-test` carrier PR #37 has no associated workflow run. All three are **NOT_EXECUTED** under the CI evidence policy. No compile, test, Clippy, or formatting pass is claimed. The carrier PR is a temporary **DO NOT MERGE** qualification branch, not a product contribution.
