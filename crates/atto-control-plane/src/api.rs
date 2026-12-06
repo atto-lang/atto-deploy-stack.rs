@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -73,6 +75,23 @@ fn validate_snapshot(target: &RuntimeTarget, snapshot: ProcessSnapshot) -> Resul
     }
     if snapshot.process_id != target.process_id {
         return Err("runtime process identity does not match its registered endpoint".into());
+    }
+    if snapshot.memory.freed_total_bytes > snapshot.memory.allocated_total_bytes {
+        return Err("runtime process freed-byte counter exceeds cumulative allocations".into());
+    }
+    if snapshot.running_actor_count.saturating_add(snapshot.suspended_actor_count) > snapshot.actor_count {
+        return Err("runtime process state counts exceed total actor count".into());
+    }
+    if snapshot.cpu.utilization_percent.is_some_and(|value| !value.is_finite() || value < 0.0) {
+        return Err("runtime process CPU utilization is not a finite non-negative value".into());
+    }
+    let mut group_names = HashSet::new();
+    for group in &snapshot.groups {
+        validate_resource_name(&group.name)
+            .map_err(|_| "runtime returned an invalid actor-group name".to_owned())?;
+        if !group_names.insert(group.name.as_str()) {
+            return Err("runtime returned duplicate actor-group names".into());
+        }
     }
     Ok(snapshot)
 }
@@ -167,8 +186,25 @@ fn validate_actor_page(
     if page.actors.len() > usize::from(limit) {
         return Err("runtime returned more actors than the requested page limit".into());
     }
-    if page.next_cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024) {
-        return Err("runtime returned an oversized actor cursor".into());
+    if page.next_cursor.as_ref().is_some_and(|cursor| cursor.is_empty() || cursor.len() > 1024) {
+        return Err("runtime returned an invalid next-page cursor".into());
+    }
+    let mut actor_refs = HashSet::new();
+    for actor in &page.actors {
+        if actor.actor.id.is_nil() || actor.actor.generation == 0 {
+            return Err("runtime returned an actor without a valid generation identity".into());
+        }
+        if !actor_refs.insert((actor.actor.id, actor.actor.generation)) {
+            return Err("runtime returned a duplicate actor generation in one page".into());
+        }
+        validate_resource_name(&actor.group)
+            .map_err(|_| "runtime returned an invalid actor-group name".to_owned())?;
+        if actor.memory.freed_total_bytes > actor.memory.allocated_total_bytes {
+            return Err("actor freed-byte counter exceeds cumulative allocations".into());
+        }
+        if actor.mailbox.messages_processed_total > actor.mailbox.messages_received_total {
+            return Err("actor mailbox processed count exceeds received count".into());
+        }
     }
     Ok(page)
 }
