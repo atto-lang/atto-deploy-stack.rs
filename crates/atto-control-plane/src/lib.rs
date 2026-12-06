@@ -9,8 +9,8 @@ pub mod ui;
 
 use std::sync::Arc;
 
-use runtime::{HttpRuntimeClient, RuntimeRegistry};
 use crate::ledger::OperationLedger;
+use runtime::{HttpRuntimeClient, RuntimeRegistry};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -20,7 +20,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(registry: RuntimeRegistry, runtime: HttpRuntimeClient, ledger: OperationLedger) -> Self {
+    pub fn new(
+        registry: RuntimeRegistry,
+        runtime: HttpRuntimeClient,
+        ledger: OperationLedger,
+    ) -> Self {
         Self {
             registry: Arc::new(registry),
             runtime: Arc::new(runtime),
