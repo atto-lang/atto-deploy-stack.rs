@@ -1,0 +1,56 @@
+use axum::{
+    body::Body,
+    http::{Request, StatusCode, header::AUTHORIZATION},
+    middleware::Next,
+    response::Response,
+};
+use subtle::ConstantTimeEq;
+
+pub async fn require_bearer(
+    expected: axum::extract::State<std::sync::Arc<str>>,
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let supplied = request.headers().get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+
+    let expected = expected.as_bytes();
+    let supplied = supplied.as_bytes();
+    if expected.len() != supplied.len() || !bool::from(expected.ct_eq(supplied)) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(request).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, body::Body, middleware, routing::get};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    async fn ok() -> &'static str { "ok" }
+
+    #[tokio::test]
+    async fn api_route_requires_exact_bearer_token() {
+        let app = Router::new()
+            .route("/api", get(ok))
+            .layer(middleware::from_fn_with_state(
+                Arc::<str>::from("a sufficiently long test token"),
+                require_bearer,
+            ));
+
+        let unauthorized = app.clone().oneshot(Request::new(Body::empty())).await.unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let mut request = Request::new(Body::empty());
+        request.headers_mut().insert(
+            AUTHORIZATION,
+            "Bearer a sufficiently long test token".parse().unwrap(),
+        );
+        let accepted = app.oneshot(request).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+    }
+}

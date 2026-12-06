@@ -1,0 +1,220 @@
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use atto_control_protocol::{
+    API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
+    RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_api_version,
+    validate_replica_count, validate_resource_name,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    auth::require_bearer,
+    runtime::{RuntimeOperations, RuntimeTarget},
+};
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: RuntimeError,
+}
+
+struct ApiError(StatusCode, String, bool);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = Json(ErrorBody {
+            error: RuntimeError {
+                code: format!("http_{}", self.0.as_u16()),
+                message: self.1,
+                retryable: self.2,
+            },
+        });
+        (self.0, body).into_response()
+    }
+}
+
+fn bad_request(message: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, message.into(), false)
+}
+
+async fn target(state: &AppState, process_id: Uuid) -> Result<RuntimeTarget, ApiError> {
+    state.registry.get(process_id).await.ok_or_else(|| {
+        ApiError(StatusCode::NOT_FOUND, "unknown process ID".into(), false)
+    })
+}
+
+fn runtime_failure(error: anyhow::Error) -> ApiError {
+    ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}"), true)
+}
+
+fn validate_snapshot(target: &RuntimeTarget, snapshot: ProcessSnapshot) -> Result<ProcessSnapshot, String> {
+    if snapshot.api_version != API_VERSION {
+        return Err("runtime returned an unsupported snapshot API version".into());
+    }
+    if snapshot.process_id != target.process_id {
+        return Err("runtime process identity does not match its registered endpoint".into());
+    }
+    Ok(snapshot)
+}
+
+#[derive(Serialize)]
+struct ProcessListEntry {
+    process_id: ProcessId,
+    snapshot: Option<ProcessSnapshot>,
+    error: Option<String>,
+}
+
+async fn list_processes(State(state): State<AppState>) -> Json<Vec<ProcessListEntry>> {
+    let mut result = Vec::new();
+    for process in state.registry.list().await {
+        match state.runtime.snapshot(&process).await {
+            Ok(snapshot) => match validate_snapshot(&process, snapshot) {
+                Ok(snapshot) => result.push(ProcessListEntry {
+                    process_id: process.process_id.clone(),
+                    snapshot: Some(snapshot),
+                    error: None,
+                }),
+                Err(error) => result.push(ProcessListEntry {
+                    process_id: process.process_id.clone(),
+                    snapshot: None,
+                    error: Some(error),
+                }),
+            },
+            Err(error) => result.push(ProcessListEntry {
+                process_id: process.process_id.clone(),
+                snapshot: None,
+                error: Some(format!("{error:#}")),
+            }),
+        }
+    }
+    Json(result)
+}
+
+async fn process_snapshot(
+    State(state): State<AppState>,
+    Path(process_id): Path<Uuid>,
+) -> Result<Json<ProcessSnapshot>, ApiError> {
+    let process = target(&state, process_id).await?;
+    let snapshot = state.runtime.snapshot(&process).await.map_err(runtime_failure)?;
+    let snapshot = validate_snapshot(&process, snapshot)
+        .map_err(|message| ApiError(StatusCode::BAD_GATEWAY, message, false))?;
+    Ok(Json(snapshot))
+}
+
+#[derive(Deserialize)]
+struct ActorListQuery {
+    cursor: Option<String>,
+    limit: Option<u16>,
+    sort: Option<String>,
+}
+
+async fn process_actors(
+    State(state): State<AppState>,
+    Path(process_id): Path<Uuid>,
+    Query(query): Query<ActorListQuery>,
+) -> Result<Json<ActorPage>, ApiError> {
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return Err(bad_request("actor page limit must be between 1 and 500"));
+    }
+    if query.cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024) {
+        return Err(bad_request("actor cursor exceeds 1024 bytes"));
+    }
+    let sort = query.sort.as_deref().unwrap_or("retained_bytes");
+    if !matches!(sort, "retained_bytes" | "cpu_time_ns" | "mailbox_bytes" | "recent") {
+        return Err(bad_request("sort must be retained_bytes, cpu_time_ns, mailbox_bytes, or recent"));
+    }
+    let process = target(&state, process_id).await?;
+    let page = state.runtime.actors(&process, query.cursor.as_deref(), limit, sort)
+        .await.map_err(runtime_failure)?;
+    if page.api_version != API_VERSION
+        || page.actors.len() > usize::from(limit)
+        || page.next_cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024)
+    {
+        return Err(ApiError(StatusCode::BAD_GATEWAY, "runtime returned an invalid actor page".into(), false));
+    }
+    Ok(Json(page))
+}
+
+async fn scale_group(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+    Json(request): Json<ScaleGroupRequest>,
+) -> Result<Json<OperationAccepted>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
+    let process = target(&state, process_id).await?;
+    let accepted = state.runtime.scale_group(&process, &group, &request)
+        .await.map_err(runtime_failure)?;
+    Ok(Json(accepted))
+}
+
+async fn deploy(
+    State(state): State<AppState>,
+    Path(process_id): Path<Uuid>,
+    Json(request): Json<DeployRequest>,
+) -> Result<Json<OperationAccepted>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&request.application).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&request.actor_type).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&request.group).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&request.version).map_err(|e| bad_request(e.to_string()))?;
+    validate_replica_count(request.replicas).map_err(|e| bad_request(e.to_string()))?;
+    let process = target(&state, process_id).await?;
+    let accepted = state.runtime.deploy(&process, &request).await.map_err(runtime_failure)?;
+    Ok(Json(accepted))
+}
+
+async fn restart_actor(
+    State(state): State<AppState>,
+    Path((process_id, actor_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<RestartActorRequest>,
+) -> Result<Json<OperationAccepted>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    if request.actor.id != actor_id || request.actor.generation == 0 {
+        return Err(bad_request("actor reference does not match path or has generation zero"));
+    }
+    if request.reason.trim().is_empty() || request.reason.len() > 512 {
+        return Err(bad_request("reason must contain 1 to 512 bytes"));
+    }
+    let process = target(&state, process_id).await?;
+    let actor: ActorRef = request.actor.clone();
+    let accepted = state.runtime.restart_actor(&process, &actor, &request)
+        .await.map_err(runtime_failure)?;
+    Ok(Json(accepted))
+}
+
+pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
+    let api = Router::new()
+        .route("/processes", get(list_processes))
+        .route("/processes/{process_id}/snapshot", get(process_snapshot))
+        .route("/processes/{process_id}/actors", get(process_actors))
+        .route("/processes/{process_id}/groups/{group}/scale", post(scale_group))
+        .route("/processes/{process_id}/deployments", post(deploy))
+        .route("/processes/{process_id}/actors/{actor_id}/restart", post(restart_actor))
+        .layer(middleware::from_fn_with_state(token, require_bearer));
+
+    Router::new()
+        .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/", get(crate::ui::index))
+        .nest("/api/v1", api)
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_version_mismatch_is_rejected_before_runtime_dispatch() {
+        assert!(validate_api_version(API_VERSION + 1).is_err());
+    }
+}

@@ -1,0 +1,182 @@
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use anyhow::{Context, anyhow};
+use async_trait::async_trait;
+use atto_control_protocol::{
+    ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
+    RestartActorRequest, RuntimeError, ScaleGroupRequest,
+};
+use reqwest::Client;
+use tokio::sync::RwLock;
+use url::Url;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct RuntimeTarget {
+    pub process_id: ProcessId,
+    pub endpoint: Url,
+    token: Arc<str>,
+}
+
+impl RuntimeTarget {
+    pub fn new(id: Uuid, mut endpoint: Url, token: String) -> Self {
+        if !endpoint.path().ends_with('/') {
+            let path = format!("{}/", endpoint.path());
+            endpoint.set_path(&path);
+        }
+        Self {
+            process_id: ProcessId(id),
+            endpoint,
+            token: Arc::from(token),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct RuntimeRegistry {
+    targets: Arc<RwLock<HashMap<Uuid, RuntimeTarget>>>,
+}
+
+impl RuntimeRegistry {
+    pub fn insert(&mut self, target: RuntimeTarget) {
+        // The registry is assembled before it is shared with request handlers.
+        Arc::get_mut(&mut self.targets)
+            .expect("cannot mutate a shared runtime registry")
+            .get_mut()
+            .insert(target.process_id.0, target);
+    }
+
+    pub async fn get(&self, id: Uuid) -> Option<RuntimeTarget> {
+        self.targets.read().await.get(&id).cloned()
+    }
+
+    pub async fn list(&self) -> Vec<RuntimeTarget> {
+        let mut targets: Vec<_> = self.targets.read().await.values().cloned().collect();
+        targets.sort_by_key(|target| target.process_id.0);
+        targets
+    }
+}
+
+#[derive(Clone)]
+pub struct HttpRuntimeClient {
+    client: Client,
+}
+
+impl HttpRuntimeClient {
+    pub fn new(timeout: Duration) -> anyhow::Result<Self> {
+        let client = Client::builder()
+            .timeout(timeout)
+            .connect_timeout(timeout)
+            .build()
+            .context("build runtime HTTP client")?;
+        Ok(Self { client })
+    }
+
+    fn endpoint(target: &RuntimeTarget, suffix: &str) -> anyhow::Result<Url> {
+        target.endpoint.join(&format!("__atto/control/v1/{suffix}"))
+            .context("construct runtime control URL")
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        target: &RuntimeTarget,
+        suffix: &str,
+    ) -> anyhow::Result<T> {
+        let response = self.client.get(Self::endpoint(target, suffix)?)
+            .bearer_auth(target.token.as_ref())
+            .send().await.context("connect to Atto runtime process")?;
+        decode_response(response).await
+    }
+
+    async fn post_json<B: serde::Serialize + Sync, T: serde::de::DeserializeOwned>(
+        &self,
+        target: &RuntimeTarget,
+        suffix: &str,
+        body: &B,
+    ) -> anyhow::Result<T> {
+        let response = self.client.post(Self::endpoint(target, suffix)?)
+            .bearer_auth(target.token.as_ref())
+            .json(body)
+            .send().await.context("send command to Atto runtime process")?;
+        decode_response(response).await
+    }
+}
+
+async fn decode_response<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> anyhow::Result<T> {
+    let status = response.status();
+    if !status.is_success() {
+        let error = response.json::<RuntimeError>().await.ok();
+        let detail = error.map(|e| format!("{}: {}", e.code, e.message))
+            .unwrap_or_else(|| format!("runtime returned HTTP {status}"));
+        return Err(anyhow!(detail).context(if status.is_server_error() {
+            "runtime rejected or failed the operation"
+        } else {
+            "runtime rejected the request"
+        }));
+    }
+    response.json::<T>().await.context("decode runtime response")
+}
+
+#[async_trait]
+pub trait RuntimeOperations: Send + Sync {
+    async fn snapshot(&self, target: &RuntimeTarget) -> anyhow::Result<ProcessSnapshot>;
+    async fn actors(
+        &self,
+        target: &RuntimeTarget,
+        cursor: Option<&str>,
+        limit: u16,
+        sort: &str,
+    ) -> anyhow::Result<ActorPage>;
+    async fn scale_group(&self, target: &RuntimeTarget, group: &str, request: &ScaleGroupRequest)
+        -> anyhow::Result<OperationAccepted>;
+    async fn deploy(&self, target: &RuntimeTarget, request: &DeployRequest)
+        -> anyhow::Result<OperationAccepted>;
+    async fn restart_actor(&self, target: &RuntimeTarget, actor: &ActorRef, request: &RestartActorRequest)
+        -> anyhow::Result<OperationAccepted>;
+}
+
+#[async_trait]
+impl RuntimeOperations for HttpRuntimeClient {
+    async fn snapshot(&self, target: &RuntimeTarget) -> anyhow::Result<ProcessSnapshot> {
+        self.get_json(target, "snapshot").await
+    }
+
+    async fn actors(
+        &self,
+        target: &RuntimeTarget,
+        cursor: Option<&str>,
+        limit: u16,
+        sort: &str,
+    ) -> anyhow::Result<ActorPage> {
+        let mut endpoint = Self::endpoint(target, "actors")?;
+        {
+            let mut query = endpoint.query_pairs_mut();
+            query.append_pair("limit", &limit.to_string());
+            query.append_pair("sort", sort);
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", cursor);
+            }
+        }
+        let response = self.client.get(endpoint)
+            .bearer_auth(target.token.as_ref())
+            .send().await.context("list actors from Atto runtime process")?;
+        decode_response(response).await
+    }
+
+    async fn scale_group(&self, target: &RuntimeTarget, group: &str, request: &ScaleGroupRequest)
+        -> anyhow::Result<OperationAccepted> {
+        self.post_json(target, &format!("groups/{group}/scale"), request).await
+    }
+
+    async fn deploy(&self, target: &RuntimeTarget, request: &DeployRequest)
+        -> anyhow::Result<OperationAccepted> {
+        self.post_json(target, "deployments", request).await
+    }
+
+    async fn restart_actor(&self, target: &RuntimeTarget, actor: &ActorRef, request: &RestartActorRequest)
+        -> anyhow::Result<OperationAccepted> {
+        self.post_json(target, &format!("actors/{}/restart", actor.id), request).await
+    }
+}

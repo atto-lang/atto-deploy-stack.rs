@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Atto Console</title>
+  <style>
+    :root { font-family: ui-sans-serif, system-ui, sans-serif; color-scheme: dark; background:#0b1020; color:#e8edf8; }
+    body { margin:0; }
+    header { display:flex; justify-content:space-between; align-items:center; padding:20px 28px; border-bottom:1px solid #26314a; background:#111a2d; }
+    h1 { font-size:20px; margin:0; letter-spacing:.02em; }
+    main { max-width:1200px; margin:28px auto; padding:0 20px; }
+    .muted { color:#9eabc4; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin:20px 0; }
+    .card, section { background:#121c31; border:1px solid #273550; border-radius:12px; padding:16px; }
+    .value { font-size:26px; font-weight:650; margin-top:8px; }
+    .toolbar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    button,input { border:1px solid #3b4c6b; border-radius:8px; padding:9px 12px; background:#0d1628; color:inherit; }
+    button { cursor:pointer; background:#243b63; }
+    button:hover { background:#315181; }
+    table { width:100%; border-collapse:collapse; margin-top:12px; }
+    th,td { text-align:left; padding:10px 8px; border-bottom:1px solid #293650; font-size:14px; }
+    th { color:#9eabc4; font-weight:550; }
+    section { margin:16px 0; overflow-x:auto; }
+    .status { color:#8fe0b2; }
+    .error { color:#ff9e9e; white-space:pre-wrap; }
+    dialog { max-width:420px; width:calc(100% - 48px); border:1px solid #435477; border-radius:12px; background:#121c31; color:inherit; }
+    dialog::backdrop { background:#020611cc; }
+    @media(max-width:620px) { header { padding:16px; } th,td { padding:8px 5px; } }
+  </style>
+</head>
+<body>
+<header>
+  <h1>Atto Console <span class="muted">/ Runtime</span></h1>
+  <div class="toolbar">
+    <span id="connection" class="muted">Not connected</span>
+    <button id="connect">Connect</button>
+    <button id="refresh">Refresh</button>
+  </div>
+</header>
+<main>
+  <p class="muted">Inspect process and actor health. Mutations are supervisor-mediated and acknowledged by the runtime.</p>
+  <section>
+    <h2>Deploy actor group</h2>
+    <form id="deployForm" class="toolbar">
+      <label>Process <select id="deployProcess" required><option value="">No process available</option></select></label>
+      <label>Application <input id="deployApplication" required maxlength="128" pattern="[A-Za-z0-9._-]+" placeholder="billing-service"></label>
+      <label>Version <input id="deployVersion" required maxlength="128" pattern="[A-Za-z0-9._-]+" placeholder="1.0.0"></label>
+      <label>Actor type <input id="deployActorType" required maxlength="128" pattern="[A-Za-z0-9._-]+" placeholder="BillingWorker"></label>
+      <label>Group <input id="deployGroup" required maxlength="128" pattern="[A-Za-z0-9._-]+" placeholder="billing-workers"></label>
+      <label>Replicas <input id="deployReplicas" type="number" min="1" max="100000" value="1" required></label>
+      <label>State model <select id="deployStateModel"><option value="stateless">Stateless</option><option value="partitioned">Partitioned</option><option value="singleton">Singleton</option><option value="stateful_unmanaged">Stateful unmanaged</option></select></label>
+      <label>Memory limit / actor (MiB) <input id="deployMemory" type="number" min="1" max="1048576" placeholder="Optional"></label>
+      <button type="submit">Submit deployment</button>
+    </form>
+    <p class="muted">The runtime supervisor validates the actor type, state model, capacity, and deployment policy before admission.</p>
+  </section>
+  <div id="error" class="error" role="alert"></div>
+  <div class="grid">
+    <div class="card"><div class="muted">Processes</div><div class="value" id="processCount">—</div></div>
+    <div class="card"><div class="muted">Live actors</div><div class="value" id="actorCount">—</div></div>
+    <div class="card"><div class="muted">Process RSS</div><div class="value" id="rss">—</div></div>
+    <div class="card"><div class="muted">CPU utilization</div><div class="value" id="cpu">—</div></div>
+  </div>
+  <section>
+    <div class="toolbar"><h2>Processes</h2><span class="muted" id="sampled"></span></div>
+    <table><thead><tr><th>Process</th><th>Runtime</th><th>Actors</th><th>RSS</th><th>CPU</th><th>Status</th><th></th></tr></thead><tbody id="processRows"><tr><td colspan="7" class="muted">Connect to a local Atto control plane.</td></tr></tbody></table>
+  </section>
+  <section>
+    <div class="toolbar"><h2>Actor groups</h2><span class="muted">Desired capacity is enforced by the process supervisor</span></div>
+    <table><thead><tr><th>Process</th><th>Group</th><th>State model</th><th>Ready</th><th>Desired</th><th>Actions</th></tr></thead><tbody id="groupRows"><tr><td colspan="6" class="muted">No process snapshots loaded.</td></tr></tbody></table>
+  </section>
+  <section>
+    <div class="toolbar"><h2>Actors</h2><span class="muted">50 per process, ranked by retained memory</span><button id="moreActors" type="button" disabled>Load next page</button></div>
+    <table><thead><tr><th>Actor ID / generation</th><th>Type</th><th>Group</th><th>Lifecycle</th><th>Retained</th><th>Mailbox</th><th>CPU time</th><th></th></tr></thead><tbody id="actorRows"><tr><td colspan="8" class="muted">No actor snapshots loaded.</td></tr></tbody></table>
+  </section>
+</main>
+<dialog id="tokenDialog">
+  <form method="dialog" id="tokenForm">
+    <h2>Connect to control plane</h2>
+    <p class="muted">Enter the operator token configured on the control-plane server. It is kept in this tab's session storage.</p>
+    <input id="token" type="password" autocomplete="current-password" required minlength="32" placeholder="Bearer token" style="width:calc(100% - 26px)">
+    <div class="toolbar" style="justify-content:flex-end;margin-top:16px">
+      <button value="cancel">Cancel</button><button id="saveToken" value="default">Connect</button>
+    </div>
+  </form>
+</dialog>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  let snapshots = [];
+  let actorPages = [];
+  const tokenKey = "atto-control-token";
+  const token = () => sessionStorage.getItem(tokenKey);
+  const bytes = n => {
+    if (n == null) return "—";
+    const units = ["B","KiB","MiB","GiB","TiB"];
+    let i = 0, value = Number(n);
+    while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
+    return value.toFixed(i ? 1 : 0) + " " + units[i];
+  };
+  const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  async function request(path, options = {}) {
+    const response = await fetch("/api/v1" + path, {
+      ...options,
+      headers: { "Authorization": "Bearer " + token(), "Content-Type":"application/json", ...(options.headers || {}) }
+    });
+    if (response.status === 401) { sessionStorage.removeItem(tokenKey); throw new Error("Unauthorized: reconnect with a valid operator token."); }
+    if (!response.ok) {
+      let detail = response.statusText;
+      try { detail = (await response.json()).error?.message || detail; } catch {}
+      throw new Error(detail);
+    }
+    return response.status === 204 ? null : response.json();
+  }
+  function render() {
+    const healthy = snapshots.filter(x => x.snapshot).map(x => x.snapshot);
+    $("processCount").textContent = snapshots.length;
+    $("actorCount").textContent = healthy.reduce((n,p) => n + p.actor_count, 0).toLocaleString();
+    $("rss").textContent = bytes(healthy.reduce((n,p) => n + p.memory.rss_bytes, 0));
+    const cpuValues = healthy.map(p => p.cpu.utilization_percent).filter(v => v != null);
+    $("cpu").textContent = cpuValues.length ? (cpuValues.reduce((a,b) => a+b,0)).toFixed(1) + "%" : "—";
+    $("sampled").textContent = healthy.length ? "Sampled " + new Date(Math.max(...healthy.map(p => p.sampled_at_unix_ms))).toLocaleTimeString() : "";
+    const processSelect = $("deployProcess");
+    const previousProcess = processSelect.value;
+    processSelect.innerHTML = snapshots.filter(entry => entry.snapshot).map(entry => {
+      const id = entry.snapshot.process_id;
+      return '<option value="' + esc(id) + '">' + esc(id) + '</option>';
+    }).join("") || '<option value="">No online process</option>';
+    if ([...processSelect.options].some(option => option.value === previousProcess)) processSelect.value = previousProcess;
+    $("processRows").innerHTML = snapshots.map(entry => {
+      const p = entry.snapshot;
+      return p ? `<tr><td><code>${esc(pp.process_id)}</code></td><td>${esc(p.runtime_version)}</td><td>${Number(p.actor_count).toLocaleString()}</td><td>${bytes(p.memory.rss_bytes)}</td><td>${p.cpu.utilization_percent == null ? "—" : p.cpu.utilization_percent.toFixed(1)+"%"}</td><td class="status">Online</td><td><button data-refresh="${esc(pp.process_id)}">Inspect</button></td></tr>`
+        : `<tr><td><code>${esc(entryentry.process_id)}</code></td><td colspan="5" class="error">${esc(entry.error)}</td><td>Offline</td></tr>`;
+    }).join("") || '<tr><td colspan="7" class="muted">No runtime processes configured. Set ATTO_RUNTIME_ENDPOINTS on the server.</td></tr>';
+    const groups = healthy.flatMap(p => p.groups.map(g => ({p,g})));
+    $("groupRows").innerHTML = groups.map(({p,g}) => `<tr><td>${esc(pp.process_id)}</td><td>${esc(g.name)}</td><td>${esc(g.state_model)}</td><td>${g.ready_replicas}</td><td>${g.desired_replicas}</td><td><button data-scale="${esc(pp.process_id)}" data-group="${esc(g.name)}" data-next="${g.desired_replicas}" data-generation="${g.generation}">Scale</button></td></tr>`).join("") || '<tr><td colspan="6" class="muted">No actor groups reported.</td></tr>';
+    const actors = healthy.flatMap(p => p.actors.map(a => ({p,a}))).slice(0,200);
+    $("actorRows").innerHTML = actors.map(({p,a}) => `<tr><td><code>${esc(a.actor.id)} / ${a.actor.generation}</code></td><td>${esc(a.actor_type)}</td><td>${esc(a.group)}</td><td>${esc(a.lifecycle)}</td><td>${bytes(a.memory.retained_bytes)}</td><td>${a.mailbox.queued_messages} / ${bytes(a.mailbox.queued_bytes)}</td><td>${(a.cpu_time_ns/1e6).toFixed(1)} ms</td><td><button data-restart="${esc(pp.process_id)}" data-actor="${esc(a.actor.id)}" data-generation="${a.actor.generation}">Restart</button></td></tr>`).join("") || '<tr><td colspan="8" class="muted">No actor snapshots reported.</td></tr>';
+  }
+  async function refresh() {
+    if (!token()) return;
+    $("error").textContent = "";
+    $("connection").textContent = "Refreshing…";
+    try {
+      snapshots = await request("/processes");
+      const online = snapshots.filter(entry => entry.snapshot);
+      actorPages = await Promise.all(online.map(async entry => {
+        const processId = entry.snapshot.process_id;
+        try {
+          const page = await request("/processes/" + processId + "/actors?limit=50&sort=retained_bytes");
+          return {processId, page};
+        } catch (error) {
+          return {processId, error:error.message};
+        }
+      }));
+      render();
+      $("connection").textContent = "Connected";
+      $("connection").className = "status";
+    } catch (error) {
+      $("error").textContent = error.message;
+      $("connection").textContent = "Disconnected";
+      $("connection").className = "error";
+    }
+  }
+  $("connect").addEventListener("click", () => { $("token").value = token() || ""; $("tokenDialog").showModal(); });
+  $("tokenForm").addEventListener("submit", event => {
+    event.preventDefault();
+    sessionStorage.setItem(tokenKey, $("token").value);
+    $("tokenDialog").close();
+    refresh();
+  });
+  $("refresh").addEventListener("click", refresh);
+  $("deployForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    const processId = $("deployProcess").value;
+    if (!processId) { $("error").textContent = "No online process is selected."; return; }
+    const memoryMiB = $("deployMemory").value;
+    const requestBody = {
+      api_version:1,
+      application:$("deployApplication").value.trim(),
+      version:$("deployVersion").value.trim(),
+      actor_type:$("deployActorType").value.trim(),
+      group:$("deployGroup").value.trim(),
+      replicas:Number($("deployReplicas").value),
+      state_model:$("deployStateModel").value,
+      memory_limit_bytes_per_actor:memoryMiB ? Number(memoryMiB) * 1024 * 1024 : null,
+      idempotency_key:crypto.randomUUID()
+    };
+    try {
+      const accepted = await request("/processes/" + processId + "/deployments", {
+        method:"POST", body:JSON.stringify(requestBody)
+      });
+      $("error").textContent = "Deployment accepted: " + accepted.operation_id + ". Refreshing status…";
+      await refresh();
+    } catch (error) { $("error").textContent = error.message; }
+  });
+  $("moreActors").addEventListener("click", async () => {
+    const pending = actorPages.filter(entry => entry.page?.next_cursor);
+    try {
+      const nextPages = await Promise.all(pending.map(async entry => {
+        const cursor = encodeURIComponent(entry.page.next_cursor);
+        const page = await request("/processes/" + entry.processId + "/actors?limit=50&sort=retained_bytes&cursor=" + cursor);
+        return {processId:entry.processId,page};
+      }));
+      actorPages = actorPages.map(entry => {
+        const next = nextPages.find(page => page.processId === entry.processId);
+        return next ? {processId:entry.processId,page:{...next.page,actors:[...entry.page.actors,...next.page.actors]}} : entry;
+      });
+      render();
+    } catch (error) { $("error").textContent = error.message; }
+  });
+  $("groupRows").addEventListener("click", async event => {
+    const button = event.target.closest("[data-scale]");
+    if (!button) return;
+    const current = Number(button.dataset.next);
+    const desired = Number(prompt("Desired replicas for " + button.dataset.group, String(current)));
+    if (!Number.isInteger(desired) || desired < 1 || desired > 100000) return;
+    try {
+      await request("/processes/" + button.dataset.scale + "/groups/" + encodeURIComponent(button.dataset.group) + "/scale", {
+        method:"POST", body:JSON.stringify({api_version:1,desired_replicas:desired,expected_generation:Number(button.dataset.generation),idempotency_key:crypto.randomUUID()})
+      });
+      await refresh();
+    } catch (error) { $("error").textContent = error.message; }
+  });
+  $("actorRows").addEventListener("click", async event => {
+    const button = event.target.closest("[data-restart]");
+    if (!button || !confirm("Request supervisor-mediated restart of this exact actor generation?")) return;
+    try {
+      await request("/processes/" + button.dataset.restart + "/actors/" + button.dataset.actor + "/restart", {
+        method:"POST", body:JSON.stringify({api_version:1,actor:{id:button.dataset.actor,generation:Number(button.dataset.generation)},reason:"operator request from Atto Console",idempotency_key:crypto.randomUUID()})
+      });
+      await refresh();
+    } catch (error) { $("error").textContent = error.message; }
+  });
+  if (token()) refresh(); else $("tokenDialog").showModal();
+})();
+</script>
+</body>
+</html>
