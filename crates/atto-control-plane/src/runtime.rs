@@ -3,8 +3,8 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use atto_control_protocol::{
-    ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
-    RestartActorRequest, RuntimeError, ScaleGroupRequest,
+    ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessGeneration, ProcessId,
+    ProcessSnapshot, RestartActorRequest, RuntimeError, ScaleGroupRequest,
 };
 use reqwest::Client;
 use tokio::sync::RwLock;
@@ -85,7 +85,7 @@ impl HttpRuntimeClient {
     fn endpoint(target: &RuntimeTarget, suffix: &str) -> anyhow::Result<Url> {
         target
             .endpoint
-            .join(&format!("__atto/control/v1/{suffix}"))
+            .join(&format!("__atto/control/v2/{suffix}"))
             .context("construct runtime control URL")
     }
 
@@ -149,6 +149,7 @@ pub trait RuntimeOperations: Send + Sync {
     async fn actors(
         &self,
         target: &RuntimeTarget,
+        process_generation: ProcessGeneration,
         cursor: Option<&str>,
         limit: u16,
         sort: &str,
@@ -181,6 +182,7 @@ impl RuntimeOperations for HttpRuntimeClient {
     async fn actors(
         &self,
         target: &RuntimeTarget,
+        process_generation: ProcessGeneration,
         cursor: Option<&str>,
         limit: u16,
         sort: &str,
@@ -188,6 +190,7 @@ impl RuntimeOperations for HttpRuntimeClient {
         let mut endpoint = Self::endpoint(target, "actors")?;
         {
             let mut query = endpoint.query_pairs_mut();
+            query.append_pair("process_generation", &process_generation.to_string());
             query.append_pair("limit", &limit.to_string());
             query.append_pair("sort", sort);
             if let Some(cursor) = cursor {
