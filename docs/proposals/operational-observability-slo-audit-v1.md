@@ -245,3 +245,8 @@ These controls overlap with the complementary PR #4. Keep them consistent during
 - The operator console sends a restrictive Content Security Policy: no external scripts, styles, images, frames, objects, or network destinations; same-origin API connections only. Inline script/style remain enabled because the MVP embeds its static UI bundle.
 
 A regression test verifies the API no-store and nosniff headers. This hardening overlaps with PR #4 and must be retained when the two branches are semantically reconciled.
+
+
+## Console script isolation
+
+The inline console script was extracted to `assets/app.js` and is served by the same-origin `/assets/app.js` route. The HTML now has no inline script tags. The CSP was tightened from `script-src 'unsafe-inline'` to `script-src 'self'`; inline styles remain allowed because the MVP still uses static inline style declarations. Regression tests assert the script policy and JavaScript asset headers.
