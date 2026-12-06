@@ -228,3 +228,10 @@ The regression suite now covers both accepted-vs-late-timeout and rejected-vs-la
 Repository PR #4, `Harden runtime transport, actor inspection, and Atto Console`, is a complementary branch based on `main`. It covers redirect refusal, duplicate process registration and fleet caps, bounded concurrent probes, actor-page validation, request body limits, response cache/security headers, and selected-process actor browsing. It edits several of the same API/runtime/UI files as this ledger branch, so it must be semantically stacked/reconciled against this branch before either change is merged; do not merge the two independent branches as if they were conflict-free.
 
 **Qualification remains blocked:** the latest ledger changes are committed, but no exact-head non-empty CI steps have been observed. Compilation, tests, Clippy, and formatting are still **NOT_EXECUTED**.
+
+
+## Additional runtime transport and registry hardening
+
+The ledger branch also disables automatic HTTP redirects on the runtime client so an operator-configured endpoint cannot redirect the runtime bearer credential to another host. Runtime process registration now rejects duplicate process UUIDs rather than silently replacing an existing endpoint, and configuration admission is capped at 128 registered processes. A regression test covers duplicate registration.
+
+These controls overlap with the complementary PR #4. Keep them consistent during the eventual semantic stack; do not merge the branches independently without reconciling their API/runtime/UI changes.
