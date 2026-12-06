@@ -1,17 +1,17 @@
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use atto_control_protocol::{
-    API_VERSION, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
+    API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
     RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_api_version,
     validate_replica_count, validate_resource_name,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
@@ -89,6 +89,38 @@ async fn process_snapshot(
     Ok(Json(snapshot))
 }
 
+#[derive(Deserialize)]
+struct ActorListQuery {
+    cursor: Option<String>,
+    limit: Option<u16>,
+    sort: Option<String>,
+}
+
+async fn process_actors(
+    State(state): State<AppState>,
+    Path(process_id): Path<Uuid>,
+    Query(query): Query<ActorListQuery>,
+) -> Result<Json<ActorPage>, ApiError> {
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return Err(bad_request("actor page limit must be between 1 and 500"));
+    }
+    if query.cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024) {
+        return Err(bad_request("actor cursor exceeds 1024 bytes"));
+    }
+    let sort = query.sort.as_deref().unwrap_or("retained_bytes");
+    if !matches!(sort, "retained_bytes" | "cpu_time_ns" | "mailbox_bytes" | "recent") {
+        return Err(bad_request("sort must be retained_bytes, cpu_time_ns, mailbox_bytes, or recent"));
+    }
+    let process = target(&state, process_id).await?;
+    let page = state.runtime.actors(&process, query.cursor.as_deref(), limit, sort)
+        .await.map_err(runtime_failure)?;
+    if page.api_version != API_VERSION || page.actors.len() > usize::from(limit) {
+        return Err(ApiError(StatusCode::BAD_GATEWAY, "runtime returned an invalid actor page".into(), false));
+    }
+    Ok(Json(page))
+}
+
 async fn scale_group(
     State(state): State<AppState>,
     Path((process_id, group)): Path<(Uuid, String)>,
@@ -142,6 +174,7 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
     let api = Router::new()
         .route("/processes", get(list_processes))
         .route("/processes/{process_id}/snapshot", get(process_snapshot))
+        .route("/processes/{process_id}/actors", get(process_actors))
         .route("/processes/{process_id}/groups/{group}/scale", post(scale_group))
         .route("/processes/{process_id}/deployments", post(deploy))
         .route("/processes/{process_id}/actors/{actor_id}/restart", post(restart_actor))
