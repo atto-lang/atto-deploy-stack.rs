@@ -58,6 +58,10 @@ impl RuntimeRegistry {
 }
 
 #[derive(Debug)]
+fn is_definitive_command_rejection(status: reqwest::StatusCode) -> bool {
+    status.is_client_error()
+}
+
 pub enum RuntimeCommandError {
     Rejected { status: reqwest::StatusCode, code: String, message: String },
     OutcomeUnknown(anyhow::Error),
@@ -138,7 +142,7 @@ async fn decode_command_response<T: serde::de::DeserializeOwned>(
 ) -> Result<T, RuntimeCommandError> {
     let status = response.status();
     if !status.is_success() {
-        if status.is_client_error() {
+        if is_definitive_command_rejection(status) {
             let error = response.json::<RuntimeError>().await.ok();
             let (code, message) = error
                 .map(|error| (error.code, error.message))
@@ -232,5 +236,20 @@ impl RuntimeOperations for HttpRuntimeClient {
     async fn restart_actor(&self, target: &RuntimeTarget, actor: &ActorRef, request: &RestartActorRequest)
         -> anyhow::Result<OperationAccepted> {
         self.post_json(target, &format!("actors/{}/restart", actor.id), request).await
+    }
+}
+
+#[cfg(test)]
+mod command_error_tests {
+    use super::*;
+
+    #[test]
+    fn only_client_error_statuses_are_definitive_rejections() {
+        assert!(is_definitive_command_rejection(reqwest::StatusCode::BAD_REQUEST));
+        assert!(is_definitive_command_rejection(reqwest::StatusCode::CONFLICT));
+        assert!(is_definitive_command_rejection(reqwest::StatusCode::UNPROCESSABLE_ENTITY));
+        assert!(!is_definitive_command_rejection(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(!is_definitive_command_rejection(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(!is_definitive_command_rejection(reqwest::StatusCode::SERVICE_UNAVAILABLE));
     }
 }
