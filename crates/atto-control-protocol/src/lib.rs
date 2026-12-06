@@ -143,7 +143,9 @@ pub struct ScaleGroupRequest {
     pub desired_replicas: u32,
     /// Optimistic concurrency guard against scaling from a stale console view.
     pub expected_generation: u64,
-    /// Runtime deduplicates retries with the same key.
+    /// Runtime persists the command receipt before applying effects. Repeating
+    /// this key with the same normalized command returns the original receipt;
+    /// reusing it for another command is rejected without side effects.
     pub idempotency_key: Uuid,
 }
 
@@ -157,6 +159,9 @@ pub struct DeployRequest {
     pub replicas: u32,
     pub state_model: GroupStateModel,
     pub memory_limit_bytes_per_actor: Option<u64>,
+    /// Runtime persists the command receipt before applying effects. Repeating
+    /// this key with the same normalized command returns the original receipt;
+    /// reusing it for another command is rejected without side effects.
     pub idempotency_key: Uuid,
 }
 
@@ -165,10 +170,16 @@ pub struct RestartActorRequest {
     pub api_version: u16,
     pub actor: ActorRef,
     pub reason: String,
+    /// Runtime persists the command receipt before applying effects. Repeating
+    /// this key with the same normalized command returns the original receipt;
+    /// reusing it for another command is rejected without side effects.
     pub idempotency_key: Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// A durable runtime-side receipt. The runtime must persist this before
+/// acknowledging admission; duplicates of the command idempotency key must
+/// return this same operation ID and acceptance time.
 pub struct OperationAccepted {
     pub api_version: u16,
     pub operation_id: Uuid,
