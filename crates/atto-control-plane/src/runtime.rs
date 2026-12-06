@@ -229,12 +229,12 @@ impl RuntimeOperations for HttpRuntimeClient {
     }
 
     async fn deploy(&self, target: &RuntimeTarget, request: &DeployRequest)
-        -> anyhow::Result<OperationAccepted> {
+        -> Result<OperationAccepted, RuntimeCommandError> {
         self.post_json(target, "deployments", request).await
     }
 
     async fn restart_actor(&self, target: &RuntimeTarget, actor: &ActorRef, request: &RestartActorRequest)
-        -> anyhow::Result<OperationAccepted> {
+        -> Result<OperationAccepted, RuntimeCommandError> {
         self.post_json(target, &format!("actors/{}/restart", actor.id), request).await
     }
 }
