@@ -108,7 +108,7 @@ pub struct AuditEvent {
     pub safe_summary: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditPage {
     pub events: Vec<AuditEvent>,
     pub next_cursor: Option<i64>,
