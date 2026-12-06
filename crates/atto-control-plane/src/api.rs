@@ -1,5 +1,11 @@
 use std::collections::HashSet;
 
+use atto_control_protocol::{
+    API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
+    RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_api_version,
+    validate_idempotency_key, validate_memory_limit, validate_replica_count,
+    validate_resource_name,
+};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -7,12 +13,6 @@ use axum::{
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
-};
-use atto_control_protocol::{
-    API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
-    RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_api_version,
-    validate_idempotency_key, validate_memory_limit, validate_replica_count,
-    validate_resource_name,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -60,16 +60,21 @@ async fn harden_api_response(mut response: Response) -> Response {
 }
 
 async fn target(state: &AppState, process_id: Uuid) -> Result<RuntimeTarget, ApiError> {
-    state.registry.get(process_id).await.ok_or_else(|| {
-        ApiError(StatusCode::NOT_FOUND, "unknown process ID".into(), false)
-    })
+    state
+        .registry
+        .get(process_id)
+        .await
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "unknown process ID".into(), false))
 }
 
 fn runtime_failure(error: anyhow::Error) -> ApiError {
     ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}"), true)
 }
 
-fn validate_snapshot(target: &RuntimeTarget, snapshot: ProcessSnapshot) -> Result<ProcessSnapshot, String> {
+fn validate_snapshot(
+    target: &RuntimeTarget,
+    snapshot: ProcessSnapshot,
+) -> Result<ProcessSnapshot, String> {
     if snapshot.api_version != API_VERSION {
         return Err("runtime returned an unsupported snapshot API version".into());
     }
@@ -79,10 +84,18 @@ fn validate_snapshot(target: &RuntimeTarget, snapshot: ProcessSnapshot) -> Resul
     if snapshot.memory.freed_total_bytes > snapshot.memory.allocated_total_bytes {
         return Err("runtime process freed-byte counter exceeds cumulative allocations".into());
     }
-    if snapshot.running_actor_count.saturating_add(snapshot.suspended_actor_count) > snapshot.actor_count {
+    if snapshot
+        .running_actor_count
+        .saturating_add(snapshot.suspended_actor_count)
+        > snapshot.actor_count
+    {
         return Err("runtime process state counts exceed total actor count".into());
     }
-    if snapshot.cpu.utilization_percent.is_some_and(|value| !value.is_finite() || value < 0.0) {
+    if snapshot
+        .cpu
+        .utilization_percent
+        .is_some_and(|value| !value.is_finite() || value < 0.0)
+    {
         return Err("runtime process CPU utilization is not a finite non-negative value".into());
     }
     let mut group_names = HashSet::new();
@@ -159,7 +172,11 @@ async fn process_snapshot(
     Path(process_id): Path<Uuid>,
 ) -> Result<Json<ProcessSnapshot>, ApiError> {
     let process = target(&state, process_id).await?;
-    let snapshot = state.runtime.snapshot(&process).await.map_err(runtime_failure)?;
+    let snapshot = state
+        .runtime
+        .snapshot(&process)
+        .await
+        .map_err(runtime_failure)?;
     let snapshot = validate_snapshot(&process, snapshot)
         .map_err(|message| ApiError(StatusCode::BAD_GATEWAY, message, false))?;
     Ok(Json(snapshot))
@@ -181,12 +198,18 @@ fn validate_actor_page(
         return Err("runtime returned an unsupported actor-page API version".into());
     }
     if page.process_id != target.process_id {
-        return Err("runtime actor page process identity does not match its registered endpoint".into());
+        return Err(
+            "runtime actor page process identity does not match its registered endpoint".into(),
+        );
     }
     if page.actors.len() > usize::from(limit) {
         return Err("runtime returned more actors than the requested page limit".into());
     }
-    if page.next_cursor.as_ref().is_some_and(|cursor| cursor.is_empty() || cursor.len() > 1024) {
+    if page
+        .next_cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.is_empty() || cursor.len() > 1024)
+    {
         return Err("runtime returned an invalid next-page cursor".into());
     }
     let mut actor_refs = HashSet::new();
@@ -218,16 +241,28 @@ async fn process_actors(
     if !(1..=500).contains(&limit) {
         return Err(bad_request("actor page limit must be between 1 and 500"));
     }
-    if query.cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024) {
+    if query
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.len() > 1024)
+    {
         return Err(bad_request("actor cursor exceeds 1024 bytes"));
     }
     let sort = query.sort.as_deref().unwrap_or("retained_bytes");
-    if !matches!(sort, "retained_bytes" | "cpu_time_ns" | "mailbox_bytes" | "recent") {
-        return Err(bad_request("sort must be retained_bytes, cpu_time_ns, mailbox_bytes, or recent"));
+    if !matches!(
+        sort,
+        "retained_bytes" | "cpu_time_ns" | "mailbox_bytes" | "recent"
+    ) {
+        return Err(bad_request(
+            "sort must be retained_bytes, cpu_time_ns, mailbox_bytes, or recent",
+        ));
     }
     let process = target(&state, process_id).await?;
-    let page = state.runtime.actors(&process, query.cursor.as_deref(), limit, sort)
-        .await.map_err(runtime_failure)?;
+    let page = state
+        .runtime
+        .actors(&process, query.cursor.as_deref(), limit, sort)
+        .await
+        .map_err(runtime_failure)?;
     let page = validate_actor_page(&process, page, limit)
         .map_err(|message| ApiError(StatusCode::BAD_GATEWAY, message, false))?;
     Ok(Json(page))
@@ -243,8 +278,11 @@ async fn scale_group(
     validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
     validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
-    let accepted = state.runtime.scale_group(&process, &group, &request)
-        .await.map_err(runtime_failure)?;
+    let accepted = state
+        .runtime
+        .scale_group(&process, &group, &request)
+        .await
+        .map_err(runtime_failure)?;
     Ok(Json(accepted))
 }
 
@@ -268,10 +306,16 @@ async fn deploy(
             | atto_control_protocol::GroupStateModel::StatefulUnmanaged
     ) && request.replicas != 1
     {
-        return Err(bad_request("singleton and stateful-unmanaged groups must be deployed with exactly one replica"));
+        return Err(bad_request(
+            "singleton and stateful-unmanaged groups must be deployed with exactly one replica",
+        ));
     }
     let process = target(&state, process_id).await?;
-    let accepted = state.runtime.deploy(&process, &request).await.map_err(runtime_failure)?;
+    let accepted = state
+        .runtime
+        .deploy(&process, &request)
+        .await
+        .map_err(runtime_failure)?;
     Ok(Json(accepted))
 }
 
@@ -283,15 +327,20 @@ async fn restart_actor(
     validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
     validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
     if request.actor.id.is_nil() || request.actor.id != actor_id || request.actor.generation == 0 {
-        return Err(bad_request("actor reference does not match path or has generation zero"));
+        return Err(bad_request(
+            "actor reference does not match path or has generation zero",
+        ));
     }
     if request.reason.trim().is_empty() || request.reason.len() > 512 {
         return Err(bad_request("reason must contain 1 to 512 bytes"));
     }
     let process = target(&state, process_id).await?;
     let actor: ActorRef = request.actor.clone();
-    let accepted = state.runtime.restart_actor(&process, &actor, &request)
-        .await.map_err(runtime_failure)?;
+    let accepted = state
+        .runtime
+        .restart_actor(&process, &actor, &request)
+        .await
+        .map_err(runtime_failure)?;
     Ok(Json(accepted))
 }
 
@@ -300,9 +349,15 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
         .route("/processes", get(list_processes))
         .route("/processes/{process_id}/snapshot", get(process_snapshot))
         .route("/processes/{process_id}/actors", get(process_actors))
-        .route("/processes/{process_id}/groups/{group}/scale", post(scale_group))
+        .route(
+            "/processes/{process_id}/groups/{group}/scale",
+            post(scale_group),
+        )
         .route("/processes/{process_id}/deployments", post(deploy))
-        .route("/processes/{process_id}/actors/{actor_id}/restart", post(restart_actor))
+        .route(
+            "/processes/{process_id}/actors/{actor_id}/restart",
+            post(restart_actor),
+        )
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::map_response(harden_api_response))
         .layer(middleware::from_fn_with_state(token, require_bearer));
@@ -345,7 +400,10 @@ mod tests {
 
     fn sample_actor(actor_id: Uuid, generation: u64) -> atto_control_protocol::ActorSnapshot {
         atto_control_protocol::ActorSnapshot {
-            actor: ActorRef { id: actor_id, generation },
+            actor: ActorRef {
+                id: actor_id,
+                generation,
+            },
             group: "workers".to_owned(),
             actor_type: "Worker".to_owned(),
             lifecycle: atto_control_protocol::ActorLifecycle::Running,
@@ -384,10 +442,7 @@ mod tests {
             api_version: API_VERSION,
             process_id: ProcessId(process_id),
             sampled_at_unix_ms: 1,
-            actors: vec![
-                sample_actor(actor_id, 1),
-                sample_actor(actor_id, 1),
-            ],
+            actors: vec![sample_actor(actor_id, 1), sample_actor(actor_id, 1)],
             next_cursor: None,
             total_estimate: Some(1),
         };
