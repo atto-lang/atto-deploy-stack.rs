@@ -22,7 +22,7 @@ impl Config {
             .context("ATTO_CONTROL_BIND must be a socket address")?;
 
         if !bind_addr.ip().is_loopback()
-            && std::env::var("ATTO_CONTROL_ALLOW_REMOTE").as_deref() != Ok("true")
+            && !matches!(std::env::var("ATTO_CONTROL_ALLOW_REMOTE").as_deref(), Ok("true"))
         {
             bail!("remote bind refused: set ATTO_CONTROL_ALLOW_REMOTE=true and terminate TLS in a trusted proxy");
         }
