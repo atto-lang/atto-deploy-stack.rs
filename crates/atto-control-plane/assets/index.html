@@ -41,6 +41,21 @@
 </header>
 <main>
   <p class="muted">Inspect process and actor health. Mutations are supervisor-mediated and acknowledged by the runtime.</p>
+  <section>
+    <h2>Deploy actor group</h2>
+    <form id="deployForm" class="toolbar">
+      <label>Process <select id="deployProcess" required><option value="">No process available</option></select></label>
+      <label>Application <input id="deployApplication" required maxlength="128" pattern="[A-Za-z0-9._-]+" placeholder="billing-service"></label>
+      <label>Version <input id="deployVersion" required maxlength="128" pattern="[A-Za-z0-9._-]+" placeholder="1.0.0"></label>
+      <label>Actor type <input id="deployActorType" required maxlength="128" pattern="[A-Za-z0-9._-]+" placeholder="BillingWorker"></label>
+      <label>Group <input id="deployGroup" required maxlength="128" pattern="[A-Za-z0-9._-]+" placeholder="billing-workers"></label>
+      <label>Replicas <input id="deployReplicas" type="number" min="1" max="100000" value="1" required></label>
+      <label>State model <select id="deployStateModel"><option value="stateless">Stateless</option><option value="partitioned">Partitioned</option><option value="singleton">Singleton</option><option value="stateful_unmanaged">Stateful unmanaged</option></select></label>
+      <label>Memory limit / actor (MiB) <input id="deployMemory" type="number" min="1" max="1048576" placeholder="Optional"></label>
+      <button type="submit">Submit deployment</button>
+    </form>
+    <p class="muted">The runtime supervisor validates the actor type, state model, capacity, and deployment policy before admission.</p>
+  </section>
   <div id="error" class="error" role="alert"></div>
   <div class="grid">
     <div class="card"><div class="muted">Processes</div><div class="value" id="processCount">—</div></div>
@@ -106,13 +121,20 @@
     const cpuValues = healthy.map(p => p.cpu.utilization_percent).filter(v => v != null);
     $("cpu").textContent = cpuValues.length ? (cpuValues.reduce((a,b) => a+b,0)).toFixed(1) + "%" : "—";
     $("sampled").textContent = healthy.length ? "Sampled " + new Date(Math.max(...healthy.map(p => p.sampled_at_unix_ms))).toLocaleTimeString() : "";
+    const processSelect = $("deployProcess");
+    const previousProcess = processSelect.value;
+    processSelect.innerHTML = snapshots.filter(entry => entry.snapshot).map(entry => {
+      const id = entry.snapshot.process_id;
+      return '<option value="' + esc(id) + '">' + esc(id) + '</option>';
+    }).join("") || '<option value="">No online process</option>';
+    if ([...processSelect.options].some(option => option.value === previousProcess)) processSelect.value = previousProcess;
     $("processRows").innerHTML = snapshots.map(entry => {
       const p = entry.snapshot;
       return p ? `<tr><td><code>${esc(pp.process_id)}</code></td><td>${esc(p.runtime_version)}</td><td>${Number(p.actor_count).toLocaleString()}</td><td>${bytes(p.memory.rss_bytes)}</td><td>${p.cpu.utilization_percent == null ? "—" : p.cpu.utilization_percent.toFixed(1)+"%"}</td><td class="status">Online</td><td><button data-refresh="${esc(pp.process_id)}">Inspect</button></td></tr>`
         : `<tr><td><code>${esc(entryentry.process_id)}</code></td><td colspan="5" class="error">${esc(entry.error)}</td><td>Offline</td></tr>`;
     }).join("") || '<tr><td colspan="7" class="muted">No runtime processes configured. Set ATTO_RUNTIME_ENDPOINTS on the server.</td></tr>';
     const groups = healthy.flatMap(p => p.groups.map(g => ({p,g})));
-    $("groupRows").innerHTML = groups.map(({p,g}) => `<tr><td>${esc(pp.process_id)}</td><td>${esc(g.name)}</td><td>${esc(g.state_model)}</td><td>${g.ready_replicas}</td><td>${g.desired_replicas}</td><td><button data-scale="${esc(pp.process_id)}" data-group="${esc(g.name)}" data-next="${g.desired_replicas}">Scale</button></td></tr>`).join("") || '<tr><td colspan="6" class="muted">No actor groups reported.</td></tr>';
+    $("groupRows").innerHTML = groups.map(({p,g}) => `<tr><td>${esc(pp.process_id)}</td><td>${esc(g.name)}</td><td>${esc(g.state_model)}</td><td>${g.ready_replicas}</td><td>${g.desired_replicas}</td><td><button data-scale="${esc(pp.process_id)}" data-group="${esc(g.name)}" data-next="${g.desired_replicas}" data-generation="${g.generation}">Scale</button></td></tr>`).join("") || '<tr><td colspan="6" class="muted">No actor groups reported.</td></tr>';
     const actors = healthy.flatMap(p => p.actors.map(a => ({p,a}))).slice(0,200);
     $("actorRows").innerHTML = actors.map(({p,a}) => `<tr><td><code>${esc(a.actor.id)} / ${a.actor.generation}</code></td><td>${esc(a.actor_type)}</td><td>${esc(a.group)}</td><td>${esc(a.lifecycle)}</td><td>${bytes(a.memory.retained_bytes)}</td><td>${a.mailbox.queued_messages} / ${bytes(a.mailbox.queued_bytes)}</td><td>${(a.cpu_time_ns/1e6).toFixed(1)} ms</td><td><button data-restart="${esc(pp.process_id)}" data-actor="${esc(a.actor.id)}" data-generation="${a.actor.generation}">Restart</button></td></tr>`).join("") || '<tr><td colspan="8" class="muted">No actor snapshots reported.</td></tr>';
   }
@@ -139,6 +161,30 @@
     refresh();
   });
   $("refresh").addEventListener("click", refresh);
+  $("deployForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    const processId = $("deployProcess").value;
+    if (!processId) { $("error").textContent = "No online process is selected."; return; }
+    const memoryMiB = $("deployMemory").value;
+    const requestBody = {
+      api_version:1,
+      application:$("deployApplication").value.trim(),
+      version:$("deployVersion").value.trim(),
+      actor_type:$("deployActorType").value.trim(),
+      group:$("deployGroup").value.trim(),
+      replicas:Number($("deployReplicas").value),
+      state_model:$("deployStateModel").value,
+      memory_limit_bytes_per_actor:memoryMiB ? Number(memoryMiB) * 1024 * 1024 : null,
+      idempotency_key:crypto.randomUUID()
+    };
+    try {
+      const accepted = await request("/processes/" + processId + "/deployments", {
+        method:"POST", body:JSON.stringify(requestBody)
+      });
+      $("error").textContent = "Deployment accepted: " + accepted.operation_id + ". Refreshing status…";
+      await refresh();
+    } catch (error) { $("error").textContent = error.message; }
+  });
   $("groupRows").addEventListener("click", async event => {
     const button = event.target.closest("[data-scale]");
     if (!button) return;
@@ -147,7 +193,7 @@
     if (!Number.isInteger(desired) || desired < 1 || desired > 100000) return;
     try {
       await request("/processes/" + button.dataset.scale + "/groups/" + encodeURIComponent(button.dataset.group) + "/scale", {
-        method:"POST", body:JSON.stringify({api_version:1,desired_replicas:desired,expected_generation:null,idempotency_key:crypto.randomUUID()})
+        method:"POST", body:JSON.stringify({api_version:1,desired_replicas:desired,expected_generation:Number(button.dataset.generation),idempotency_key:crypto.randomUUID()})
       });
       await refresh();
     } catch (error) { $("error").textContent = error.message; }
