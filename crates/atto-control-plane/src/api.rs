@@ -87,7 +87,7 @@ async fn record_intent(
 fn accepted_from_record(
     operation: &OperationRecord,
 ) -> Result<Option<OperationAccepted>, ApiError> {
-    if operation.status != OperationStatus::Accepted {
+    if !matches!(operation.status, OperationStatus::Accepted | OperationStatus::Running | OperationStatus::Converged) {
         return Ok(None);
     }
     let operation_id = operation.runtime_operation_id.ok_or_else(|| {
@@ -112,7 +112,10 @@ async fn record_runtime_acceptance(
     let ledger = state.ledger.clone();
     let runtime_id = accepted.operation_id;
     let accepted_at = accepted.accepted_at_unix_ms;
-    let message = accepted.message.clone();
+    if accepted.api_version != API_VERSION {
+        return Err(ApiError(StatusCode::BAD_GATEWAY, "runtime returned an unsupported operation receipt version".into(), false));
+    }
+    let message = "Runtime accepted the operation".to_owned();
     tokio::task::spawn_blocking(move || {
         ledger.accept_runtime_operation(operation_id, runtime_id, accepted_at, &message)
     })
@@ -138,27 +141,6 @@ async fn record_dispatch_unknown(
     .await
     .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?
     .map(|_| ())
-    .map_err(ledger_failure)
-}
-
-async fn transition_pending(
-    state: &AppState,
-    operation: OperationRecord,
-    next: OperationStatus,
-    decision: &'static str,
-    reason_code: Option<&'static str>,
-    summary: &'static str,
-) -> Result<(), ApiError> {
-    if operation.status != OperationStatus::Pending {
-        return Ok(());
-    }
-    let ledger = state.ledger.clone();
-    tokio::task::spawn_blocking(move || {
-        let _ = ledger.transition(operation.operation_id, next, decision, reason_code, summary)?;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await
-    .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?
     .map_err(ledger_failure)
 }
 
@@ -301,7 +283,12 @@ async fn scale_group(
     match state.runtime.scale_group(&process, &group, &request).await {
         Ok(accepted) => {
             record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(accepted))
+            Ok(Json(OperationAccepted {
+                api_version: API_VERSION,
+                operation_id: accepted.operation_id,
+                accepted_at_unix_ms: accepted.accepted_at_unix_ms,
+                message: "Runtime accepted the operation".into(),
+            }))
         }
         Err(error) => {
             record_dispatch_unknown(
