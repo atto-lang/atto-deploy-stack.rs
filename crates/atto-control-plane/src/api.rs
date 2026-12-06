@@ -48,12 +48,22 @@ fn bad_request(message: impl Into<String>) -> ApiError {
 
 fn ledger_failure(error: anyhow::Error) -> ApiError {
     tracing::error!(error = %error, "durable operation ledger failure");
-    ApiError(StatusCode::SERVICE_UNAVAILABLE, "durable audit ledger unavailable; mutation was not acknowledged".into(), true)
+    ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "durable audit ledger unavailable; mutation was not acknowledged".into(),
+        true,
+    )
 }
 
 fn command_fingerprint<T: Serialize>(value: &T) -> Result<String, ApiError> {
     let bytes = serde_json::to_vec(value)
-        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, format!("cannot normalize command: {error}"), false))?;
+        .map_err(|error| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("cannot normalize command: {error}"),
+                false,
+            )
+        })?;
     let digest = Sha256::digest(bytes);
     let mut encoded = String::with_capacity(64);
     for byte in digest {
@@ -105,7 +115,10 @@ fn runtime_failure(error: anyhow::Error) -> ApiError {
     ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}"), true)
 }
 
-fn validate_snapshot(target: &RuntimeTarget, snapshot: ProcessSnapshot) -> Result<ProcessSnapshot, String> {
+fn validate_snapshot(
+    target: &RuntimeTarget,
+    snapshot: ProcessSnapshot,
+) -> Result<ProcessSnapshot, String> {
     if snapshot.api_version != API_VERSION {
         return Err("runtime returned an unsupported snapshot API version".into());
     }
@@ -180,7 +193,9 @@ async fn process_actors(
     }
     let sort = query.sort.as_deref().unwrap_or("retained_bytes");
     if !matches!(sort, "retained_bytes" | "cpu_time_ns" | "mailbox_bytes" | "recent") {
-        return Err(bad_request("sort must be retained_bytes, cpu_time_ns, mailbox_bytes, or recent"));
+        return Err(bad_request(
+            "sort must be retained_bytes, cpu_time_ns, mailbox_bytes, or recent",
+        ));
     }
     let process = target(&state, process_id).await?;
     let page = state.runtime.actors(&process, query.cursor.as_deref(), limit, sort)
@@ -189,7 +204,11 @@ async fn process_actors(
         || page.actors.len() > usize::from(limit)
         || page.next_cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024)
     {
-        return Err(ApiError(StatusCode::BAD_GATEWAY, "runtime returned an invalid actor page".into(), false));
+        return Err(ApiError(
+            StatusCode::BAD_GATEWAY,
+            "runtime returned an invalid actor page".into(),
+            false,
+        ));
     }
     Ok(Json(page))
 }
@@ -222,7 +241,10 @@ async fn scale_group(
         }
         Err(error) => {
             transition_pending(&state, operation, OperationStatus::Failed, "failed",
-                Some("runtime_unavailable"), "Runtime did not acknowledge the scale request").await?;
+                Some("runtime_unavailable"),
+                "Runtime did not acknowledge the scale request",
+            )
+            .await?;
             Err(runtime_failure(error))
         }
     }
@@ -243,10 +265,16 @@ async fn deploy(
     let operation = record_intent(&state, OperationIntent {
         idempotency_key: request.idempotency_key,
         kind: "deploy".into(),
-        target: format!("process:{process_id}/application:{}/group:{}", request.application, request.group),
+        target: format!(
+            "process:{process_id}/application:{}/group:{}",
+            request.application, request.group
+        ),
         principal: "shared-token:local-operator".into(),
         request_fingerprint: command_fingerprint(&request)?,
-        safe_summary: format!("Deploy {} version {} with {} replicas", request.application, request.version, request.replicas),
+        safe_summary: format!(
+            "Deploy {} version {} with {} replicas",
+            request.application, request.version, request.replicas
+        ),
         correlation_id: None,
     }).await?;
     match state.runtime.deploy(&process, &request).await {
@@ -257,7 +285,10 @@ async fn deploy(
         }
         Err(error) => {
             transition_pending(&state, operation, OperationStatus::Failed, "failed",
-                Some("runtime_unavailable"), "Runtime did not acknowledge the deployment request").await?;
+                Some("runtime_unavailable"),
+                "Runtime did not acknowledge the deployment request",
+            )
+            .await?;
             Err(runtime_failure(error))
         }
     }
@@ -324,7 +355,10 @@ async fn restart_actor(
         target: format!("process:{process_id}/actor:{}/generation:{}", actor.id, actor.generation),
         principal: "shared-token:local-operator".into(),
         request_fingerprint: command_fingerprint(&request)?,
-        safe_summary: format!("Request restart for actor {} generation {}", actor.id, actor.generation),
+        safe_summary: format!(
+            "Request restart for actor {} generation {}",
+            actor.id, actor.generation
+        ),
         correlation_id: None,
     }).await?;
     match state.runtime.restart_actor(&process, &actor, &request).await {
@@ -335,7 +369,10 @@ async fn restart_actor(
         }
         Err(error) => {
             transition_pending(&state, operation, OperationStatus::Failed, "failed",
-                Some("runtime_unavailable"), "Runtime did not acknowledge the actor restart request").await?;
+                Some("runtime_unavailable"),
+                "Runtime did not acknowledge the actor restart request",
+            )
+            .await?;
             Err(runtime_failure(error))
         }
     }
