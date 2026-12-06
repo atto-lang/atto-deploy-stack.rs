@@ -206,6 +206,8 @@ pub fn validate_api_version(version: u16) -> Result<(), ProtocolError> {
 /// Keep path segments unambiguous and safe for runtime endpoint routing.
 pub fn validate_resource_name(value: &str) -> Result<(), ProtocolError> {
     if value.is_empty()
+        || value == "."
+        || value == ".."
         || value.len() > 128
         || !value
             .bytes()
@@ -253,6 +255,8 @@ mod tests {
     fn resource_names_cannot_inject_path_segments() {
         assert!(validate_resource_name("http-workers.v2").is_ok());
         assert!(validate_resource_name("../admin").is_err());
+        assert!(validate_resource_name(".").is_err());
+        assert!(validate_resource_name("..").is_err());
         assert!(validate_resource_name("group/name").is_err());
         assert!(validate_resource_name("").is_err());
     }
