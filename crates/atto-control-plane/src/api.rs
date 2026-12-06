@@ -343,6 +343,78 @@ mod tests {
         assert!(validate_actor_page(&target, page, 10).is_err());
     }
 
+    fn sample_actor(actor_id: Uuid, generation: u64) -> atto_control_protocol::ActorSnapshot {
+        atto_control_protocol::ActorSnapshot {
+            actor: ActorRef { id: actor_id, generation },
+            group: "workers".to_owned(),
+            actor_type: "Worker".to_owned(),
+            lifecycle: atto_control_protocol::ActorLifecycle::Running,
+            memory: atto_control_protocol::MemoryUsage {
+                retained_bytes: 64,
+                allocated_total_bytes: 128,
+                freed_total_bytes: 64,
+                mailbox_bytes: 0,
+                stack_bytes: 0,
+                native_bytes: 0,
+                shared_retained_bytes: 0,
+                unattributed_bytes: 0,
+            },
+            mailbox: atto_control_protocol::MailboxStats {
+                queued_messages: 0,
+                queued_bytes: 0,
+                messages_received_total: 10,
+                messages_processed_total: 10,
+                oldest_message_age_ms: None,
+            },
+            cpu_time_ns: 100,
+            last_state_change_unix_ms: 1,
+        }
+    }
+
+    #[test]
+    fn actor_pages_reject_duplicate_actor_generations() {
+        let process_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            process_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        let actor_id = Uuid::new_v4();
+        let page = ActorPage {
+            api_version: API_VERSION,
+            process_id: ProcessId(process_id),
+            sampled_at_unix_ms: 1,
+            actors: vec![
+                sample_actor(actor_id, 1),
+                sample_actor(actor_id, 1),
+            ],
+            next_cursor: None,
+            total_estimate: Some(1),
+        };
+        assert!(validate_actor_page(&target, page, 10).is_err());
+    }
+
+    #[test]
+    fn actor_pages_reject_impossible_memory_and_mailbox_counters() {
+        let process_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            process_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        let mut actor = sample_actor(Uuid::new_v4(), 1);
+        actor.memory.freed_total_bytes = actor.memory.allocated_total_bytes + 1;
+        let page = ActorPage {
+            api_version: API_VERSION,
+            process_id: ProcessId(process_id),
+            sampled_at_unix_ms: 1,
+            actors: vec![actor],
+            next_cursor: None,
+            total_estimate: Some(1),
+        };
+        assert!(validate_actor_page(&target, page, 10).is_err());
+    }
+
     #[test]
     fn actor_pages_reject_oversized_cursors() {
         let process_id = Uuid::new_v4();
