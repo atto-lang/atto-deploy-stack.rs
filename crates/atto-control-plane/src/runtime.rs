@@ -38,12 +38,16 @@ pub struct RuntimeRegistry {
 }
 
 impl RuntimeRegistry {
-    pub fn insert(&mut self, target: RuntimeTarget) {
+    pub fn insert(&mut self, target: RuntimeTarget) -> anyhow::Result<()> {
         // The registry is assembled before it is shared with request handlers.
-        Arc::get_mut(&mut self.targets)
-            .expect("cannot mutate a shared runtime registry")
-            .get_mut()
-            .insert(target.process_id.0, target);
+        let targets = Arc::get_mut(&mut self.targets)
+            .ok_or_else(|| anyhow!("cannot mutate a shared runtime registry"))?
+            .get_mut();
+        if targets.contains_key(&target.process_id.0) {
+            return Err(anyhow!("duplicate runtime process ID {}", target.process_id.0));
+        }
+        targets.insert(target.process_id.0, target);
+        Ok(())
     }
 
     pub async fn get(&self, id: Uuid) -> Option<RuntimeTarget> {
@@ -96,6 +100,8 @@ impl HttpRuntimeClient {
         let client = Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout)
+            // Never forward runtime bearer credentials to redirect destinations.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("build runtime HTTP client")?;
         Ok(Self { client })
@@ -242,6 +248,31 @@ impl RuntimeOperations for HttpRuntimeClient {
 #[cfg(test)]
 mod command_error_tests {
     use super::*;
+
+
+    #[test]
+    fn runtime_registry_rejects_duplicate_process_ids() {
+        let process_id = Uuid::new_v4();
+        let endpoint = Url::parse("http://127.0.0.1:7444/").unwrap();
+        let mut registry = RuntimeRegistry::default();
+        registry
+            .insert(RuntimeTarget::new(
+                process_id,
+                endpoint.clone(),
+                "runtime-token-one".to_owned(),
+            ))
+            .unwrap();
+        assert!(
+            registry
+                .insert(RuntimeTarget::new(
+                    process_id,
+                    endpoint,
+                    "runtime-token-two".to_owned(),
+                ))
+                .is_err()
+        );
+        assert_eq!(registry.list().len(), 1);
+    }
 
     #[test]
     fn only_client_error_statuses_are_definitive_rejections() {
