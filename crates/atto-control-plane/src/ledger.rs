@@ -341,6 +341,14 @@ impl OperationLedger {
         message: &str,
     ) -> anyhow::Result<OperationRecord> {
         validate_summary(message)?;
+        if runtime_operation_id.is_nil() {
+            bail!("runtime operation ID must not be nil");
+        }
+        if accepted_at_unix_ms == 0 {
+            bail!("runtime acceptance timestamp must be positive");
+        }
+        let accepted_at_sql = i64::try_from(accepted_at_unix_ms)
+            .context("runtime acceptance timestamp exceeds SQLite integer range")?;
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load_operation(&tx, operation_id)?
@@ -361,7 +369,7 @@ impl OperationLedger {
             params![
                 now as i64,
                 runtime_operation_id.to_string(),
-                accepted_at_unix_ms as i64,
+                accepted_at_sql,
                 message,
                 operation_id.to_string()
             ],
@@ -782,6 +790,31 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(version, SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn invalid_runtime_receipt_is_rejected_without_advancing_operation() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
+        assert!(ledger
+            .accept_runtime_operation(
+                record.operation_id,
+                Uuid::nil(),
+                1_800_000_000_000,
+                "receipt",
+            )
+            .is_err());
+        assert!(ledger
+            .accept_runtime_operation(
+                record.operation_id,
+                Uuid::new_v4(),
+                0,
+                "receipt",
+            )
+            .is_err());
+        let unchanged = ledger.get_operation(record.operation_id).unwrap().unwrap();
+        assert_eq!(unchanged.status, OperationStatus::Pending);
+        assert!(unchanged.runtime_operation_id.is_none());
     }
 
     #[test]
