@@ -23,6 +23,7 @@ The same control API is intended for the console, CLI, and SDKs. The web console
 - Include process identity and actor generation in inspection and mutation requests.
 - Scaling uses desired replicas for a supervisor-managed group and requires the runtime to validate group semantics.
 - A successful control-plane response means the runtime acknowledged the command, not that the requested state has already converged.
+- Mutations first record an intent in the local SQLite operation ledger; if that durable write fails, the control plane refuses to dispatch the mutation.
 
 ## Status
 
