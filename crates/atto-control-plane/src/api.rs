@@ -28,23 +28,44 @@ struct ErrorBody {
     error: RuntimeError,
 }
 
-struct ApiError(StatusCode, String, bool);
+struct ApiError {
+    status: StatusCode,
+    code: String,
+    message: String,
+    retryable: bool,
+}
+
+impl ApiError {
+    fn new(
+        status: StatusCode,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+            retryable,
+        }
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = Json(ErrorBody {
             error: RuntimeError {
-                code: format!("http_{}", self.0.as_u16()),
-                message: self.1,
-                retryable: self.2,
+                code: self.code,
+                message: self.message,
+                retryable: self.retryable,
             },
         });
-        (self.0, body).into_response()
+        (self.status, body).into_response()
     }
 }
 
 fn bad_request(message: impl Into<String>) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, message.into(), false)
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", message, false)
 }
 
 async fn harden_api_response(mut response: Response) -> Response {
@@ -64,11 +85,31 @@ async fn target(state: &AppState, process_id: Uuid) -> Result<RuntimeTarget, Api
         .registry
         .get(process_id)
         .await
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "unknown process ID".into(), false))
+        .ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, "unknown_process", "unknown process ID", false)
+        })
 }
 
 fn runtime_failure(error: anyhow::Error) -> ApiError {
-    ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}"), true)
+    if let Some(runtime_error) = error.downcast_ref::<crate::runtime::RuntimeHttpError>() {
+        let status = if runtime_error.status == StatusCode::CONFLICT.as_u16() {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return ApiError::new(
+            status,
+            runtime_error.code.clone(),
+            runtime_error.message.clone(),
+            runtime_error.retryable,
+        );
+    }
+    ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "runtime_unavailable",
+        format!("{error:#}"),
+        true,
+    )
 }
 
 fn validate_snapshot(
@@ -180,7 +221,7 @@ async fn process_snapshot(
         .await
         .map_err(runtime_failure)?;
     let snapshot = validate_snapshot(&process, snapshot)
-        .map_err(|message| ApiError(StatusCode::BAD_GATEWAY, message, false))?;
+        .map_err(|message| ApiError::new(StatusCode::BAD_GATEWAY, "invalid_runtime_snapshot", message, false))?;
     Ok(Json(snapshot))
 }
 
@@ -277,7 +318,7 @@ async fn process_actors(
         .await
         .map_err(runtime_failure)?;
     let page = validate_actor_page(&process, process_generation, page, limit)
-        .map_err(|message| ApiError(StatusCode::BAD_GATEWAY, message, false))?;
+        .map_err(|message| ApiError::new(StatusCode::BAD_GATEWAY, "invalid_runtime_actor_page", message, false))?;
     Ok(Json(page))
 }
 
