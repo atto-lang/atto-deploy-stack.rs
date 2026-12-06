@@ -1,0 +1,165 @@
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    middleware,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use atto_control_protocol::{
+    API_VERSION, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
+    RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_api_version,
+    validate_replica_count, validate_resource_name,
+};
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    auth::require_bearer,
+    runtime::{RuntimeOperations, RuntimeTarget},
+};
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: RuntimeError,
+}
+
+struct ApiError(StatusCode, String, bool);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = Json(ErrorBody {
+            error: RuntimeError {
+                code: format!("http_{}", self.0.as_u16()),
+                message: self.1,
+                retryable: self.2,
+            },
+        });
+        (self.0, body).into_response()
+    }
+}
+
+fn bad_request(message: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, message.into(), false)
+}
+
+async fn target(state: &AppState, process_id: Uuid) -> Result<RuntimeTarget, ApiError> {
+    state.registry.get(process_id).await.ok_or_else(|| {
+        ApiError(StatusCode::NOT_FOUND, "unknown process ID".into(), false)
+    })
+}
+
+fn runtime_failure(error: anyhow::Error) -> ApiError {
+    ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}"), true)
+}
+
+#[derive(Serialize)]
+struct ProcessListEntry {
+    process_id: ProcessId,
+    snapshot: Option<ProcessSnapshot>,
+    error: Option<String>,
+}
+
+async fn list_processes(State(state): State<AppState>) -> Json<Vec<ProcessListEntry>> {
+    let mut result = Vec::new();
+    for process in state.registry.list().await {
+        match state.runtime.snapshot(&process).await {
+            Ok(snapshot) => result.push(ProcessListEntry {
+                process_id: process.process_id,
+                snapshot: Some(snapshot),
+                error: None,
+            }),
+            Err(error) => result.push(ProcessListEntry {
+                process_id: process.process_id,
+                snapshot: None,
+                error: Some(format!("{error:#}")),
+            }),
+        }
+    }
+    Json(result)
+}
+
+async fn process_snapshot(
+    State(state): State<AppState>,
+    Path(process_id): Path<Uuid>,
+) -> Result<Json<ProcessSnapshot>, ApiError> {
+    let process = target(&state, process_id).await?;
+    let snapshot = state.runtime.snapshot(&process).await.map_err(runtime_failure)?;
+    Ok(Json(snapshot))
+}
+
+async fn scale_group(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+    Json(request): Json<ScaleGroupRequest>,
+) -> Result<Json<OperationAccepted>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
+    let process = target(&state, process_id).await?;
+    let accepted = state.runtime.scale_group(&process, &group, &request)
+        .await.map_err(runtime_failure)?;
+    Ok(Json(accepted))
+}
+
+async fn deploy(
+    State(state): State<AppState>,
+    Path(process_id): Path<Uuid>,
+    Json(request): Json<DeployRequest>,
+) -> Result<Json<OperationAccepted>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&request.application).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&request.actor_type).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&request.group).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&request.version).map_err(|e| bad_request(e.to_string()))?;
+    validate_replica_count(request.replicas).map_err(|e| bad_request(e.to_string()))?;
+    let process = target(&state, process_id).await?;
+    let accepted = state.runtime.deploy(&process, &request).await.map_err(runtime_failure)?;
+    Ok(Json(accepted))
+}
+
+async fn restart_actor(
+    State(state): State<AppState>,
+    Path((process_id, actor_id)): Path<(Uuid, Uuid)>,
+    Json(request): Json<RestartActorRequest>,
+) -> Result<Json<OperationAccepted>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    if request.actor.id != actor_id || request.actor.generation == 0 {
+        return Err(bad_request("actor reference does not match path or has generation zero"));
+    }
+    if request.reason.trim().is_empty() || request.reason.len() > 512 {
+        return Err(bad_request("reason must contain 1 to 512 bytes"));
+    }
+    let process = target(&state, process_id).await?;
+    let actor: ActorRef = request.actor.clone();
+    let accepted = state.runtime.restart_actor(&process, &actor, &request)
+        .await.map_err(runtime_failure)?;
+    Ok(Json(accepted))
+}
+
+pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
+    let api = Router::new()
+        .route("/processes", get(list_processes))
+        .route("/processes/{process_id}/snapshot", get(process_snapshot))
+        .route("/processes/{process_id}/groups/{group}/scale", post(scale_group))
+        .route("/processes/{process_id}/deployments", post(deploy))
+        .route("/processes/{process_id}/actors/{actor_id}/restart", post(restart_actor))
+        .layer(middleware::from_fn_with_state(token, require_bearer));
+
+    Router::new()
+        .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/", get(crate::ui::index))
+        .nest("/api/v1", api)
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_version_mismatch_is_rejected_before_runtime_dispatch() {
+        assert!(validate_api_version(API_VERSION + 1).is_err());
+    }
+}
