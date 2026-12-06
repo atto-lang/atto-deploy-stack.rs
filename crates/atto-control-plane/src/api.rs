@@ -194,7 +194,7 @@ async fn record_runtime_rejection(
 }
 
 fn runtime_command_failure(error: RuntimeCommandError) -> ApiError {
-    match error {
+    match &error {
         RuntimeCommandError::Rejected { .. } => ApiError(
             StatusCode::BAD_GATEWAY,
             error.to_string(),
