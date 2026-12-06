@@ -577,6 +577,7 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route("/", get(crate::ui::index))
+        .route("/assets/app.js", get(crate::ui::app_js))
         .nest("/api/v1", api)
         .with_state(state)
 }
