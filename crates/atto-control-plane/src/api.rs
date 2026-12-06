@@ -175,17 +175,13 @@ async fn record_dispatch_unknown(
 async fn record_runtime_rejection(
     state: &AppState,
     operation_id: Uuid,
+    status: reqwest::StatusCode,
     summary: &'static str,
 ) -> Result<(), ApiError> {
     let ledger = state.ledger.clone();
+    let reason_code = format!("runtime_http_{}", status.as_u16());
     tokio::task::spawn_blocking(move || {
-        ledger.transition(
-            operation_id,
-            OperationStatus::Failed,
-            "rejected",
-            Some("runtime_rejected"),
-            summary,
-        )
+        ledger.record_runtime_rejection(operation_id, &reason_code, summary)
     })
     .await
     .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?
@@ -358,10 +354,11 @@ async fn scale_group(
                 message: "Runtime accepted the operation".into(),
             }))
         }
-        Err(error @ RuntimeCommandError::Rejected { .. }) => {
+        Err(error @ RuntimeCommandError::Rejected { status, .. }) => {
             record_runtime_rejection(
                 &state,
                 operation.operation_id,
+                status,
                 "Runtime definitively rejected the command",
             )
             .await?;
