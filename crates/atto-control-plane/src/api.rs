@@ -12,11 +12,13 @@ use atto_control_protocol::{
     validate_replica_count, validate_resource_name,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     AppState,
     auth::require_bearer,
+    ledger::{OperationIntent, OperationRecord, OperationStatus},
     runtime::{RuntimeOperations, RuntimeTarget},
 };
 
@@ -42,6 +44,55 @@ impl IntoResponse for ApiError {
 
 fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, message.into(), false)
+}
+
+fn ledger_failure(error: anyhow::Error) -> ApiError {
+    tracing::error!(error = %error, "durable operation ledger failure");
+    ApiError(StatusCode::SERVICE_UNAVAILABLE, "durable audit ledger unavailable; mutation was not acknowledged".into(), true)
+}
+
+fn command_fingerprint<T: Serialize>(value: &T) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, format!("cannot normalize command: {error}"), false))?;
+    let digest = Sha256::digest(bytes);
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut encoded, "{byte:02x}");
+    }
+    Ok(encoded)
+}
+
+async fn record_intent(
+    state: &AppState,
+    intent: OperationIntent,
+) -> Result<OperationRecord, ApiError> {
+    let ledger = state.ledger.clone();
+    let result = tokio::task::spawn_blocking(move || ledger.record_intent(&intent))
+        .await
+        .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?;
+    result.map(|(record, _duplicate)| record).map_err(ledger_failure)
+}
+
+async fn transition_pending(
+    state: &AppState,
+    operation: OperationRecord,
+    next: OperationStatus,
+    decision: &'static str,
+    reason_code: Option<&'static str>,
+    summary: &'static str,
+) -> Result<(), ApiError> {
+    if operation.status != OperationStatus::Pending {
+        return Ok(());
+    }
+    let ledger = state.ledger.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = ledger.transition(operation.operation_id, next, decision, reason_code, summary)?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?
+    .map_err(ledger_failure)
 }
 
 async fn target(state: &AppState, process_id: Uuid) -> Result<RuntimeTarget, ApiError> {
@@ -152,9 +203,29 @@ async fn scale_group(
     validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
-    let accepted = state.runtime.scale_group(&process, &group, &request)
-        .await.map_err(runtime_failure)?;
-    Ok(Json(accepted))
+    let operation = record_intent(&state, OperationIntent {
+        idempotency_key: request.idempotency_key,
+        kind: "scale_group".into(),
+        target: format!("process:{process_id}/group:{group}"),
+        // Until principal-aware RBAC lands, this identifies the shared local
+        // operator credential without pretending to identify an individual.
+        principal: "shared-token:local-operator".into(),
+        request_fingerprint: command_fingerprint(&request)?,
+        safe_summary: format!("Set group {group} desired replicas to {}", request.desired_replicas),
+        correlation_id: None,
+    }).await?;
+    match state.runtime.scale_group(&process, &group, &request).await {
+        Ok(accepted) => {
+            transition_pending(&state, operation, OperationStatus::Accepted, "accepted", None,
+                "Runtime acknowledged the scale request").await?;
+            Ok(Json(accepted))
+        }
+        Err(error) => {
+            transition_pending(&state, operation, OperationStatus::Failed, "failed",
+                Some("runtime_unavailable"), "Runtime did not acknowledge the scale request").await?;
+            Err(runtime_failure(error))
+        }
+    }
 }
 
 async fn deploy(
@@ -169,8 +240,27 @@ async fn deploy(
     validate_resource_name(&request.version).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.replicas).map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
-    let accepted = state.runtime.deploy(&process, &request).await.map_err(runtime_failure)?;
-    Ok(Json(accepted))
+    let operation = record_intent(&state, OperationIntent {
+        idempotency_key: request.idempotency_key,
+        kind: "deploy".into(),
+        target: format!("process:{process_id}/application:{}/group:{}", request.application, request.group),
+        principal: "shared-token:local-operator".into(),
+        request_fingerprint: command_fingerprint(&request)?,
+        safe_summary: format!("Deploy {} version {} with {} replicas", request.application, request.version, request.replicas),
+        correlation_id: None,
+    }).await?;
+    match state.runtime.deploy(&process, &request).await {
+        Ok(accepted) => {
+            transition_pending(&state, operation, OperationStatus::Accepted, "accepted", None,
+                "Runtime acknowledged the deployment request").await?;
+            Ok(Json(accepted))
+        }
+        Err(error) => {
+            transition_pending(&state, operation, OperationStatus::Failed, "failed",
+                Some("runtime_unavailable"), "Runtime did not acknowledge the deployment request").await?;
+            Err(runtime_failure(error))
+        }
+    }
 }
 
 async fn restart_actor(
@@ -187,9 +277,27 @@ async fn restart_actor(
     }
     let process = target(&state, process_id).await?;
     let actor: ActorRef = request.actor.clone();
-    let accepted = state.runtime.restart_actor(&process, &actor, &request)
-        .await.map_err(runtime_failure)?;
-    Ok(Json(accepted))
+    let operation = record_intent(&state, OperationIntent {
+        idempotency_key: request.idempotency_key,
+        kind: "restart_actor".into(),
+        target: format!("process:{process_id}/actor:{}/generation:{}", actor.id, actor.generation),
+        principal: "shared-token:local-operator".into(),
+        request_fingerprint: command_fingerprint(&request)?,
+        safe_summary: format!("Request restart for actor {} generation {}", actor.id, actor.generation),
+        correlation_id: None,
+    }).await?;
+    match state.runtime.restart_actor(&process, &actor, &request).await {
+        Ok(accepted) => {
+            transition_pending(&state, operation, OperationStatus::Accepted, "accepted", None,
+                "Runtime acknowledged the actor restart request").await?;
+            Ok(Json(accepted))
+        }
+        Err(error) => {
+            transition_pending(&state, operation, OperationStatus::Failed, "failed",
+                Some("runtime_unavailable"), "Runtime did not acknowledge the actor restart request").await?;
+            Err(runtime_failure(error))
+        }
+    }
 }
 
 pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
