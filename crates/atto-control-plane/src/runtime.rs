@@ -7,6 +7,22 @@ use atto_control_protocol::{
     ProcessSnapshot, RestartActorRequest, RuntimeError, ScaleGroupRequest,
 };
 use reqwest::Client;
+
+#[derive(Debug)]
+pub struct RuntimeHttpError {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+}
+
+impl std::fmt::Display for RuntimeHttpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for RuntimeHttpError {}
 use tokio::sync::RwLock;
 use url::Url;
 use uuid::Uuid;
@@ -127,14 +143,16 @@ async fn decode_response<T: serde::de::DeserializeOwned>(
 ) -> anyhow::Result<T> {
     let status = response.status();
     if !status.is_success() {
-        let error = response.json::<RuntimeError>().await.ok();
-        let detail = error
-            .map(|e| format!("{}: {}", e.code, e.message))
-            .unwrap_or_else(|| format!("runtime returned HTTP {status}"));
-        return Err(anyhow!(detail).context(if status.is_server_error() {
-            "runtime rejected or failed the operation"
-        } else {
-            "runtime rejected the request"
+        let error = response.json::<RuntimeError>().await.unwrap_or_else(|_| RuntimeError {
+            code: "invalid_runtime_error".to_owned(),
+            message: format!("runtime returned HTTP {status} without a valid error body"),
+            retryable: status.is_server_error(),
+        });
+        return Err(anyhow::Error::new(RuntimeHttpError {
+            status: status.as_u16(),
+            code: error.code,
+            message: error.message,
+            retryable: error.retryable,
         }));
     }
     response
