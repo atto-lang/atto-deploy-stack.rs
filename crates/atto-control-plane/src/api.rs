@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
@@ -548,6 +548,18 @@ async fn restart_actor(
     }
 }
 
+fn harden_api_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-content-type-options"),
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
 pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
     let api = Router::new()
         .route("/processes", get(list_processes))
@@ -558,7 +570,9 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
         .route("/processes/{process_id}/actors/{actor_id}/restart", post(restart_actor))
         .route("/operations/{operation_id}", get(get_operation))
         .route("/audit/events", get(list_audit_events))
-        .layer(middleware::from_fn_with_state(token, require_bearer));
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn_with_state(token, require_bearer))
+        .layer(middleware::map_response(harden_api_response));
 
     Router::new()
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
@@ -575,4 +589,14 @@ mod tests {
     fn protocol_version_mismatch_is_rejected_before_runtime_dispatch() {
         assert!(validate_api_version(API_VERSION + 1).is_err());
     }
+    #[test]
+    fn authenticated_api_responses_disable_caching_and_sniffing() {
+        let response = harden_api_response(Response::new(axum::body::Body::empty()));
+        assert_eq!(response.headers()[axum::http::header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[axum::http::HeaderName::from_static("x-content-type-options")],
+            "nosniff"
+        );
+    }
+
 }
