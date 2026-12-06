@@ -19,7 +19,7 @@ use crate::{
     AppState,
     auth::require_bearer,
     ledger::{AuditPage, OperationIntent, OperationRecord, OperationStatus},
-    runtime::{RuntimeOperations, RuntimeTarget},
+    runtime::{RuntimeCommandError, RuntimeOperations, RuntimeTarget},
 };
 
 #[derive(Serialize)]
@@ -172,6 +172,42 @@ async fn record_dispatch_unknown(
     .map_err(ledger_failure)
 }
 
+async fn record_runtime_rejection(
+    state: &AppState,
+    operation_id: Uuid,
+    summary: &'static str,
+) -> Result<(), ApiError> {
+    let ledger = state.ledger.clone();
+    tokio::task::spawn_blocking(move || {
+        ledger.transition(
+            operation_id,
+            OperationStatus::Failed,
+            "rejected",
+            Some("runtime_rejected"),
+            summary,
+        )
+    })
+    .await
+    .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?
+    .map(|_| ())
+    .map_err(ledger_failure)
+}
+
+fn runtime_command_failure(error: RuntimeCommandError) -> ApiError {
+    match error {
+        RuntimeCommandError::Rejected { .. } => ApiError(
+            StatusCode::BAD_GATEWAY,
+            error.to_string(),
+            false,
+        ),
+        RuntimeCommandError::OutcomeUnknown(_) => ApiError(
+            StatusCode::BAD_GATEWAY,
+            error.to_string(),
+            true,
+        ),
+    }
+}
+
 async fn target(state: &AppState, process_id: Uuid) -> Result<RuntimeTarget, ApiError> {
     state.registry.get(process_id).await.ok_or_else(|| {
         ApiError(StatusCode::NOT_FOUND, "unknown process ID".into(), false)
@@ -322,14 +358,23 @@ async fn scale_group(
                 message: "Runtime accepted the operation".into(),
             }))
         }
-        Err(error) => {
+        Err(error @ RuntimeCommandError::Rejected { .. }) => {
+            record_runtime_rejection(
+                &state,
+                operation.operation_id,
+                "Runtime definitively rejected the command",
+            )
+            .await?;
+            Err(runtime_command_failure(error))
+        }
+        Err(error @ RuntimeCommandError::OutcomeUnknown(_)) => {
             record_dispatch_unknown(
                 &state,
                 operation.operation_id,
                 "Runtime response was not received; retry only with the same idempotency key",
             )
             .await?;
-            Err(runtime_failure(error))
+            Err(runtime_command_failure(error))
         }
     }
 }
@@ -379,14 +424,23 @@ async fn deploy(
                 message: "Runtime accepted the operation".into(),
             }))
         }
-        Err(error) => {
+        Err(error @ RuntimeCommandError::Rejected { .. }) => {
+            record_runtime_rejection(
+                &state,
+                operation.operation_id,
+                "Runtime definitively rejected the command",
+            )
+            .await?;
+            Err(runtime_command_failure(error))
+        }
+        Err(error @ RuntimeCommandError::OutcomeUnknown(_)) => {
             record_dispatch_unknown(
                 &state,
                 operation.operation_id,
                 "Runtime response was not received; retry only with the same idempotency key",
             )
             .await?;
-            Err(runtime_failure(error))
+            Err(runtime_command_failure(error))
         }
     }
 }
@@ -476,14 +530,23 @@ async fn restart_actor(
                 message: "Runtime accepted the operation".into(),
             }))
         }
-        Err(error) => {
+        Err(error @ RuntimeCommandError::Rejected { .. }) => {
+            record_runtime_rejection(
+                &state,
+                operation.operation_id,
+                "Runtime definitively rejected the command",
+            )
+            .await?;
+            Err(runtime_command_failure(error))
+        }
+        Err(error @ RuntimeCommandError::OutcomeUnknown(_)) => {
             record_dispatch_unknown(
                 &state,
                 operation.operation_id,
                 "Runtime response was not received; retry only with the same idempotency key",
             )
             .await?;
-            Err(runtime_failure(error))
+            Err(runtime_command_failure(error))
         }
     }
 }
