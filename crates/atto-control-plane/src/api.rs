@@ -140,6 +140,26 @@ struct ActorListQuery {
     sort: Option<String>,
 }
 
+fn validate_actor_page(
+    target: &RuntimeTarget,
+    page: ActorPage,
+    limit: u16,
+) -> Result<ActorPage, String> {
+    if page.api_version != API_VERSION {
+        return Err("runtime returned an unsupported actor-page API version".into());
+    }
+    if page.process_id != target.process_id {
+        return Err("runtime actor page process identity does not match its registered endpoint".into());
+    }
+    if page.actors.len() > usize::from(limit) {
+        return Err("runtime returned more actors than the requested page limit".into());
+    }
+    if page.next_cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024) {
+        return Err("runtime returned an oversized actor cursor".into());
+    }
+    Ok(page)
+}
+
 async fn process_actors(
     State(state): State<AppState>,
     Path(process_id): Path<Uuid>,
@@ -159,13 +179,8 @@ async fn process_actors(
     let process = target(&state, process_id).await?;
     let page = state.runtime.actors(&process, query.cursor.as_deref(), limit, sort)
         .await.map_err(runtime_failure)?;
-    if page.api_version != API_VERSION
-        || page.process_id != process.process_id
-        || page.actors.len() > usize::from(limit)
-        || page.next_cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024)
-    {
-        return Err(ApiError(StatusCode::BAD_GATEWAY, "runtime returned an invalid actor page".into(), false));
-    }
+    let page = validate_actor_page(&process, page, limit)
+        .map_err(|message| ApiError(StatusCode::BAD_GATEWAY, message, false))?;
     Ok(Json(page))
 }
 
@@ -243,5 +258,44 @@ mod tests {
     #[test]
     fn protocol_version_mismatch_is_rejected_before_runtime_dispatch() {
         assert!(validate_api_version(API_VERSION + 1).is_err());
+    }
+
+    #[test]
+    fn actor_pages_must_belong_to_the_requested_process() {
+        let expected_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            expected_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        let page = ActorPage {
+            api_version: API_VERSION,
+            process_id: ProcessId(other_id),
+            sampled_at_unix_ms: 1,
+            actors: Vec::new(),
+            next_cursor: None,
+            total_estimate: Some(0),
+        };
+        assert!(validate_actor_page(&target, page, 10).is_err());
+    }
+
+    #[test]
+    fn actor_pages_reject_oversized_cursors() {
+        let process_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            process_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        let page = ActorPage {
+            api_version: API_VERSION,
+            process_id: ProcessId(process_id),
+            sampled_at_unix_ms: 1,
+            actors: Vec::new(),
+            next_cursor: Some("x".repeat(1025)),
+            total_estimate: Some(0),
+        };
+        assert!(validate_actor_page(&target, page, 10).is_err());
     }
 }
