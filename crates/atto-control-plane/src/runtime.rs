@@ -6,7 +6,7 @@ use atto_control_protocol::{
     ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot, RestartActorRequest,
     RuntimeError, ScaleGroupRequest,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use tokio::sync::RwLock;
 use url::Url;
 use uuid::Uuid;
@@ -39,8 +39,11 @@ pub struct RuntimeRegistry {
 
 impl RuntimeRegistry {
     pub fn insert(&mut self, target: RuntimeTarget) {
-        // Configuration is assembled before the server starts.
-        Arc::make_mut(&mut self.targets).get_mut().insert(target.process_id.0, target);
+        // The registry is assembled before it is shared with request handlers.
+        Arc::get_mut(&mut self.targets)
+            .expect("cannot mutate a shared runtime registry")
+            .get_mut()
+            .insert(target.process_id.0, target);
     }
 
     pub async fn get(&self, id: Uuid) -> Option<RuntimeTarget> {
@@ -146,14 +149,5 @@ impl RuntimeOperations for HttpRuntimeClient {
     async fn restart_actor(&self, target: &RuntimeTarget, actor: &ActorRef, request: &RestartActorRequest)
         -> anyhow::Result<OperationAccepted> {
         self.post_json(target, &format!("actors/{}/restart", actor.id), request).await
-    }
-}
-
-pub fn runtime_error_status(error: &anyhow::Error) -> StatusCode {
-    let message = format!("{error:#}");
-    if message.contains("timed out") || message.contains("connect") {
-        StatusCode::BAD_GATEWAY
-    } else {
-        StatusCode::BAD_GATEWAY
     }
 }
