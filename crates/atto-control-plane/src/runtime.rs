@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
@@ -57,6 +57,31 @@ impl RuntimeRegistry {
     }
 }
 
+#[derive(Debug)]
+pub enum RuntimeCommandError {
+    Rejected { status: reqwest::StatusCode, code: String, message: String },
+    OutcomeUnknown(anyhow::Error),
+}
+
+impl fmt::Display for RuntimeCommandError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected { status, code, message } => {
+                write!(formatter, "runtime rejected command with HTTP {status} ({code}): {message}")
+            }
+            Self::OutcomeUnknown(error) => write!(formatter, "runtime command outcome unknown: {error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeCommandError {}
+
+impl RuntimeCommandError {
+    pub fn is_definitive_rejection(&self) -> bool {
+        matches!(self, Self::Rejected { .. })
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpRuntimeClient {
     client: Client,
@@ -93,13 +118,42 @@ impl HttpRuntimeClient {
         target: &RuntimeTarget,
         suffix: &str,
         body: &B,
-    ) -> anyhow::Result<T> {
-        let response = self.client.post(Self::endpoint(target, suffix)?)
+    ) -> Result<T, RuntimeCommandError> {
+        let endpoint = Self::endpoint(target, suffix)
+            .map_err(RuntimeCommandError::OutcomeUnknown)?;
+        let response = self.client.post(endpoint)
             .bearer_auth(target.token.as_ref())
             .json(body)
-            .send().await.context("send command to Atto runtime process")?;
-        decode_response(response).await
+            .send()
+            .await
+            .map_err(|error| RuntimeCommandError::OutcomeUnknown(
+                anyhow!(error).context("send command to Atto runtime process")
+            ))?;
+        decode_command_response(response).await
     }
+}
+
+async fn decode_command_response<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, RuntimeCommandError> {
+    let status = response.status();
+    if !status.is_success() {
+        if status.is_client_error() {
+            let error = response.json::<RuntimeError>().await.ok();
+            let (code, message) = error
+                .map(|error| (error.code, error.message))
+                .unwrap_or_else(|| (format!("http_{status}"), "runtime rejected the command".into()));
+            return Err(RuntimeCommandError::Rejected { status, code, message });
+        }
+        return Err(RuntimeCommandError::OutcomeUnknown(anyhow!(
+            "runtime returned HTTP {status}; command may have been applied"
+        )));
+    }
+    response.json::<T>().await.map_err(|error| {
+        RuntimeCommandError::OutcomeUnknown(
+            anyhow!(error).context("runtime returned success but receipt could not be decoded")
+        )
+    })
 }
 
 async fn decode_response<T: serde::de::DeserializeOwned>(
@@ -130,11 +184,11 @@ pub trait RuntimeOperations: Send + Sync {
         sort: &str,
     ) -> anyhow::Result<ActorPage>;
     async fn scale_group(&self, target: &RuntimeTarget, group: &str, request: &ScaleGroupRequest)
-        -> anyhow::Result<OperationAccepted>;
+        -> Result<OperationAccepted, RuntimeCommandError>;
     async fn deploy(&self, target: &RuntimeTarget, request: &DeployRequest)
-        -> anyhow::Result<OperationAccepted>;
+        -> Result<OperationAccepted, RuntimeCommandError>;
     async fn restart_actor(&self, target: &RuntimeTarget, actor: &ActorRef, request: &RestartActorRequest)
-        -> anyhow::Result<OperationAccepted>;
+        -> Result<OperationAccepted, RuntimeCommandError>;
 }
 
 #[async_trait]
@@ -166,7 +220,7 @@ impl RuntimeOperations for HttpRuntimeClient {
     }
 
     async fn scale_group(&self, target: &RuntimeTarget, group: &str, request: &ScaleGroupRequest)
-        -> anyhow::Result<OperationAccepted> {
+        -> Result<OperationAccepted, RuntimeCommandError> {
         self.post_json(target, &format!("groups/{group}/scale"), request).await
     }
 
