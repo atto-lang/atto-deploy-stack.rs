@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
@@ -71,29 +71,54 @@ struct ProcessListEntry {
     error: Option<String>,
 }
 
-async fn list_processes(State(state): State<AppState>) -> Json<Vec<ProcessListEntry>> {
-    let mut result = Vec::new();
-    for process in state.registry.list().await {
-        match state.runtime.snapshot(&process).await {
-            Ok(snapshot) => match validate_snapshot(&process, snapshot) {
-                Ok(snapshot) => result.push(ProcessListEntry {
-                    process_id: process.process_id.clone(),
-                    snapshot: Some(snapshot),
-                    error: None,
-                }),
-                Err(error) => result.push(ProcessListEntry {
-                    process_id: process.process_id.clone(),
-                    snapshot: None,
-                    error: Some(error),
-                }),
+async fn inspect_process(state: AppState, process: RuntimeTarget) -> ProcessListEntry {
+    match state.runtime.snapshot(&process).await {
+        Ok(snapshot) => match validate_snapshot(&process, snapshot) {
+            Ok(snapshot) => ProcessListEntry {
+                process_id: process.process_id.clone(),
+                snapshot: Some(snapshot),
+                error: None,
             },
-            Err(error) => result.push(ProcessListEntry {
+            Err(error) => ProcessListEntry {
                 process_id: process.process_id.clone(),
                 snapshot: None,
-                error: Some(format!("{error:#}")),
-            }),
+                error: Some(error),
+            },
+        },
+        Err(error) => ProcessListEntry {
+            process_id: process.process_id.clone(),
+            snapshot: None,
+            error: Some(format!("{error:#}")),
+        },
+    }
+}
+
+async fn list_processes(State(state): State<AppState>) -> Json<Vec<ProcessListEntry>> {
+    // Bounded fan-out avoids serial timeout multiplication while limiting
+    // concurrent probes against a large runtime fleet.
+    const MAX_IN_FLIGHT: usize = 16;
+    let mut pending = state.registry.list().await.into_iter();
+    let mut tasks = tokio::task::JoinSet::new();
+
+    for _ in 0..MAX_IN_FLIGHT {
+        if let Some(process) = pending.next() {
+            let state = state.clone();
+            tasks.spawn(async move { inspect_process(state, process).await });
         }
     }
+
+    let mut result = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(entry) => result.push(entry),
+            Err(error) => tracing::error!(%error, "process snapshot task failed"),
+        }
+        if let Some(process) = pending.next() {
+            let state = state.clone();
+            tasks.spawn(async move { inspect_process(state, process).await });
+        }
+    }
+    result.sort_by_key(|entry| entry.process_id.0);
     Json(result)
 }
 
@@ -135,6 +160,7 @@ async fn process_actors(
     let page = state.runtime.actors(&process, query.cursor.as_deref(), limit, sort)
         .await.map_err(runtime_failure)?;
     if page.api_version != API_VERSION
+        || page.process_id != process.process_id
         || page.actors.len() > usize::from(limit)
         || page.next_cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024)
     {
@@ -200,6 +226,7 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
         .route("/processes/{process_id}/groups/{group}/scale", post(scale_group))
         .route("/processes/{process_id}/deployments", post(deploy))
         .route("/processes/{process_id}/actors/{actor_id}/restart", post(restart_actor))
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(token, require_bearer));
 
     Router::new()
