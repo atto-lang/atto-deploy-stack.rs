@@ -38,12 +38,16 @@ pub struct RuntimeRegistry {
 }
 
 impl RuntimeRegistry {
-    pub fn insert(&mut self, target: RuntimeTarget) {
+    pub fn insert(&mut self, target: RuntimeTarget) -> anyhow::Result<()> {
         // The registry is assembled before it is shared with request handlers.
-        Arc::get_mut(&mut self.targets)
-            .expect("cannot mutate a shared runtime registry")
-            .get_mut()
-            .insert(target.process_id.0, target);
+        let targets = Arc::get_mut(&mut self.targets)
+            .ok_or_else(|| anyhow!("cannot mutate a shared runtime registry"))?
+            .get_mut();
+        if targets.contains_key(&target.process_id.0) {
+            return Err(anyhow!("duplicate runtime process ID {}", target.process_id.0));
+        }
+        targets.insert(target.process_id.0, target);
+        Ok(())
     }
 
     pub async fn get(&self, id: Uuid) -> Option<RuntimeTarget> {
@@ -67,6 +71,9 @@ impl HttpRuntimeClient {
         let client = Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout)
+            // Runtime endpoints are configured by operators, but a redirect
+            // must never forward a runtime bearer credential to another host.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("build runtime HTTP client")?;
         Ok(Self { client })
