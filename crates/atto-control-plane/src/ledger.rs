@@ -387,7 +387,7 @@ fn now_ms() -> anyhow::Result<u64> {
 }
 
 fn insert_event(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     operation_id: Option<Uuid>,
     principal: &str,
     action: &str,
