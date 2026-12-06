@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 
 use atto_control_protocol::{
-    API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
-    RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_api_version,
-    validate_idempotency_key, validate_memory_limit, validate_replica_count,
-    validate_resource_name,
+    API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessGeneration,
+    ProcessId, ProcessSnapshot, RestartActorRequest, RuntimeError, ScaleGroupRequest,
+    validate_api_version, validate_idempotency_key, validate_memory_limit,
+    validate_process_generation, validate_replica_count, validate_resource_name,
 };
 use axum::{
     Json, Router,
@@ -81,6 +81,8 @@ fn validate_snapshot(
     if snapshot.process_id != target.process_id {
         return Err("runtime process identity does not match its registered endpoint".into());
     }
+    validate_process_generation(snapshot.process_generation)
+        .map_err(|_| "runtime returned a nil process generation".to_owned())?;
     if snapshot.memory.freed_total_bytes > snapshot.memory.allocated_total_bytes {
         return Err("runtime process freed-byte counter exceeds cumulative allocations".into());
     }
@@ -184,6 +186,7 @@ async fn process_snapshot(
 
 #[derive(Deserialize)]
 struct ActorListQuery {
+    process_generation: Option<Uuid>,
     cursor: Option<String>,
     limit: Option<u16>,
     sort: Option<String>,
@@ -191,6 +194,7 @@ struct ActorListQuery {
 
 fn validate_actor_page(
     target: &RuntimeTarget,
+    expected_process_generation: ProcessGeneration,
     page: ActorPage,
     limit: u16,
 ) -> Result<ActorPage, String> {
@@ -201,6 +205,11 @@ fn validate_actor_page(
         return Err(
             "runtime actor page process identity does not match its registered endpoint".into(),
         );
+    }
+    validate_process_generation(page.process_generation)
+        .map_err(|_| "runtime returned a nil actor-page process generation".to_owned())?;
+    if page.process_generation != expected_process_generation {
+        return Err("runtime actor page belongs to a different process incarnation".into());
     }
     if page.actors.len() > usize::from(limit) {
         return Err("runtime returned more actors than the requested page limit".into());
@@ -248,6 +257,10 @@ async fn process_actors(
     {
         return Err(bad_request("actor cursor exceeds 1024 bytes"));
     }
+    let process_generation = query
+        .process_generation
+        .ok_or_else(|| bad_request("process_generation is required"))?;
+    validate_process_generation(process_generation).map_err(|e| bad_request(e.to_string()))?;
     let sort = query.sort.as_deref().unwrap_or("retained_bytes");
     if !matches!(
         sort,
@@ -260,10 +273,10 @@ async fn process_actors(
     let process = target(&state, process_id).await?;
     let page = state
         .runtime
-        .actors(&process, query.cursor.as_deref(), limit, sort)
+        .actors(&process, process_generation, query.cursor.as_deref(), limit, sort)
         .await
         .map_err(runtime_failure)?;
-    let page = validate_actor_page(&process, page, limit)
+    let page = validate_actor_page(&process, process_generation, page, limit)
         .map_err(|message| ApiError(StatusCode::BAD_GATEWAY, message, false))?;
     Ok(Json(page))
 }
@@ -277,6 +290,8 @@ async fn scale_group(
     validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
     validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
+    validate_process_generation(request.expected_process_generation)
+        .map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
     let accepted = state
         .runtime
@@ -298,6 +313,8 @@ async fn deploy(
     validate_resource_name(&request.version).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.replicas).map_err(|e| bad_request(e.to_string()))?;
     validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
+    validate_process_generation(request.expected_process_generation)
+        .map_err(|e| bad_request(e.to_string()))?;
     validate_memory_limit(request.memory_limit_bytes_per_actor)
         .map_err(|e| bad_request(e.to_string()))?;
     if matches!(
@@ -326,6 +343,8 @@ async fn restart_actor(
 ) -> Result<Json<OperationAccepted>, ApiError> {
     validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
     validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
+    validate_process_generation(request.expected_process_generation)
+        .map_err(|e| bad_request(e.to_string()))?;
     if request.actor.id.is_nil() || request.actor.id != actor_id || request.actor.generation == 0 {
         return Err(bad_request(
             "actor reference does not match path or has generation zero",
@@ -367,7 +386,7 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
         .route("/", get(crate::ui::index))
         .route("/assets/console.css", get(crate::ui::console_css))
         .route("/assets/console.js", get(crate::ui::console_js))
-        .nest("/api/v1", api)
+        .nest("/api/v2", api)
         .with_state(state)
 }
 
@@ -392,12 +411,15 @@ mod tests {
         let page = ActorPage {
             api_version: API_VERSION,
             process_id: ProcessId(other_id),
+            process_generation: Uuid::new_v4(),
             sampled_at_unix_ms: 1,
             actors: Vec::new(),
             next_cursor: None,
             total_estimate: Some(0),
         };
-        assert!(validate_actor_page(&target, page, 10).is_err());
+        assert!(
+            validate_actor_page(&target, Uuid::new_v4(), page, 10).is_err()
+        );
     }
 
     fn sample_actor(actor_id: Uuid, generation: u64) -> atto_control_protocol::ActorSnapshot {
@@ -443,12 +465,15 @@ mod tests {
         let page = ActorPage {
             api_version: API_VERSION,
             process_id: ProcessId(process_id),
+            process_generation: Uuid::new_v4(),
             sampled_at_unix_ms: 1,
             actors: vec![sample_actor(actor_id, 1), sample_actor(actor_id, 1)],
             next_cursor: None,
             total_estimate: Some(1),
         };
-        assert!(validate_actor_page(&target, page, 10).is_err());
+        assert!(
+            validate_actor_page(&target, Uuid::new_v4(), page, 10).is_err()
+        );
     }
 
     #[test]
@@ -469,7 +494,9 @@ mod tests {
             next_cursor: None,
             total_estimate: Some(1),
         };
-        assert!(validate_actor_page(&target, page, 10).is_err());
+        assert!(
+            validate_actor_page(&target, Uuid::new_v4(), page, 10).is_err()
+        );
     }
 
     #[test]
@@ -488,6 +515,8 @@ mod tests {
             next_cursor: Some("x".repeat(1025)),
             total_estimate: Some(0),
         };
-        assert!(validate_actor_page(&target, page, 10).is_err());
+        assert!(
+            validate_actor_page(&target, Uuid::new_v4(), page, 10).is_err()
+        );
     }
 }
