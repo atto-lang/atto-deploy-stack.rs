@@ -21,6 +21,7 @@ tracing-subscriber.workspace = true
 url = "2"
 uuid.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
