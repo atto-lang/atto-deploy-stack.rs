@@ -1,27 +1,37 @@
-# Runtime control protocol v1
+# Runtime control protocol v2
 
-The process-local runtime adapter exposes the following authenticated routes beneath `/__atto/control/v1`:
+The process-local runtime adapter exposes the following authenticated routes beneath `/__atto/control/v2`:
 
 | Method | Path | Meaning |
 |---|---|---|
 | GET | `/snapshot` | Bounded process and actor-group summary (no full actor dump) |
-| GET | `/actors?limit=100&sort=retained_bytes&cursor=…` | Cursor-paginated actor inspection |
+| GET | `/actors?process_generation={uuid}&limit=100&sort=retained_bytes&cursor=…` | Cursor-paginated actor inspection bound to one process incarnation |
 | POST | `/groups/{group}/scale` | Set supervisor-managed desired replicas |
 | POST | `/deployments` | Submit a deployment request to the runtime supervisor |
 | POST | `/actors/{actor_id}/restart` | Request restart of an exact actor generation |
 
-All requests/responses carry or imply API version 1. Unknown versions must be rejected. Mutations carry a UUID idempotency key; duplicate requests must return the original operation result rather than execute twice. Scale requests must include the observed group generation as a required optimistic-concurrency precondition.
+All requests/responses carry or imply API version 2. Unknown versions must be rejected. Mutations carry a UUID idempotency key; duplicate requests must return the original operation result rather than execute twice. Scale requests must include both the observed group generation and the observed process generation as required optimistic-concurrency preconditions.
+
+## Process incarnation and stale-command rejection
+
+Every runtime process MUST generate one cryptographically random UUID when it starts. This `process_generation` is immutable for the lifetime of that process and MUST be newly generated on every restart; it must not be restored from a persisted snapshot, derived from a PID, or reused. It is separate from the stable `process_id`.
+
+Every process snapshot and actor page returns both `process_id` and `process_generation`. Every actor-list request supplies the expected process generation as a query parameter. Every deploy, scale, and restart command carries `expected_process_generation`. Before any command side effect, the runtime must compare the supplied generation to its current boot generation and reject mismatches with HTTP 409 and a structured `stale_process_generation` error. The runtime must not “helpfully” re-resolve the request against the new process incarnation.
+
+The console must take the generation from the latest authenticated process snapshot and send that exact UUID with actor inspection and mutations. A page returned for another process incarnation must be discarded. Actor and group generation counters remain useful within a process, but are no longer relied upon as the sole stale-reference protection across process restarts.
 
 ## Required runtime behavior
 
 - Authenticate every request with the configured runtime credential.
-- Validate request version, resource names, replica bounds, actor generation, and page bounds.
+- Validate request version, resource names, replica bounds, actor generation, process generation, and page bounds.
+- Generate a fresh immutable process-generation UUID at every process start and include it in all process snapshots and actor pages.
+- Reject deploy, scale, restart, and actor-list requests whose expected process generation is not the current boot generation before any side effect. Return HTTP 409 with `stale_process_generation`.
 - Return actor lists in bounded pages; opaque cursors must be bound to a process incarnation/snapshot and must not permit unbounded scans.
 - Re-check group generation when `expected_generation` is present.
 - Route restart requests through the actor's supervisor. Never destroy or recreate actor internals directly from the control plane.
 - Reject unsafe scale operations (singleton/stateful-unmanaged) unless a supported migration strategy is specified.
 - Acknowledge admission with an operation ID. Expose subsequent convergence through snapshots and, later, operation-status events.
-- Include the process ID and actor generation in snapshots. A reused actor ID must have a larger generation.
+- Include process ID, process generation, and actor generation in snapshots. A reused actor ID must have a larger generation.
 - Return memory counters with explicit meanings: retained, cumulative allocated, cumulative freed, shared-retained, and unattributed are distinct quantities.
 - State whether a snapshot is internally consistent. Approximate snapshots must set `accounting_consistent=false`.
 - Do not perform heap scans on the normal snapshot path. Use allocator hooks, per-worker/sharded counters, and optional sampled profiling.
@@ -47,3 +57,8 @@ The Rust crate `atto-control-protocol` is the source of truth for the initial Ru
 - Resource path segments `.` and `..` are invalid, including when the rest of the value would otherwise be a valid path segment.
 - The console selects one process for actor inspection and fetches one bounded page at a time rather than fan-out querying every process on every refresh.
 - The console HTML uses restrictive security headers, including a same-origin-only connection policy and frame denial.
+
+
+## Version 2 migration
+
+Protocol v2 is intentionally not wire-compatible with v1 because process-generation preconditions are required fields. The management API path is `/api/v2`; the process-local runtime path is `/__atto/control/v2`. A runtime that has not implemented v2 must fail closed and must not accept v1 lifecycle mutations from the v2 control plane. Mixed-version rollouts require an explicit adapter/compatibility deployment; the v2 console must not silently downgrade.
