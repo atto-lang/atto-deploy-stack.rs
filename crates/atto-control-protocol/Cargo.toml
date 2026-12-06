@@ -8,7 +8,6 @@ description = "Versioned control and observability protocol for Atto runtime pro
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 
