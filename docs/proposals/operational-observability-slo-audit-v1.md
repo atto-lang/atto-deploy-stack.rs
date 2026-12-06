@@ -235,3 +235,13 @@ Repository PR #4, `Harden runtime transport, actor inspection, and Atto Console`
 The ledger branch also disables automatic HTTP redirects on the runtime client so an operator-configured endpoint cannot redirect the runtime bearer credential to another host. Runtime process registration now rejects duplicate process UUIDs rather than silently replacing an existing endpoint, and configuration admission is capped at 128 registered processes. A regression test covers duplicate registration.
 
 These controls overlap with the complementary PR #4. Keep them consistent during the eventual semantic stack; do not merge the branches independently without reconciling their API/runtime/UI changes.
+
+
+## HTTP and console response hardening checkpoint
+
+- Runtime HTTP redirects are disabled so a configured runtime endpoint cannot redirect its bearer credential to another authority.
+- Control-plane JSON request bodies are capped at 64 KiB.
+- Authenticated API responses use `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+- The operator console sends a restrictive Content Security Policy: no external scripts, styles, images, frames, objects, or network destinations; same-origin API connections only. Inline script/style remain enabled because the MVP embeds its static UI bundle.
+
+A regression test verifies the API no-store and nosniff headers. This hardening overlaps with PR #4 and must be retained when the two branches are semantically reconciled.
