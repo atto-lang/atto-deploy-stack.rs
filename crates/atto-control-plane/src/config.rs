@@ -7,7 +7,6 @@ use uuid::Uuid;
 use crate::{ledger::OperationLedger, runtime::{RuntimeRegistry, RuntimeTarget}};
 use std::path::PathBuf;
 
-#[derive(Clone)]
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub operator_token: String,
