@@ -723,6 +723,68 @@ mod tests {
     }
 
     #[test]
+    fn v1_database_migrates_additively_without_losing_operations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy-v1.sqlite");
+        let operation_id = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(
+                "CREATE TABLE ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO ledger_meta(key,value) VALUES('schema_version','1');
+                 CREATE TABLE operations (
+                    operation_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    kind TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    principal TEXT NOT NULL,
+                    request_fingerprint TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN
+                        ('pending','accepted','running','converged','failed')),
+                    created_at_unix_ms INTEGER NOT NULL,
+                    updated_at_unix_ms INTEGER NOT NULL,
+                    failure_code TEXT
+                 );
+                 CREATE TABLE audit_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT NOT NULL UNIQUE,
+                    occurred_at_unix_ms INTEGER NOT NULL,
+                    operation_id TEXT REFERENCES operations(operation_id),
+                    principal TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    reason_code TEXT,
+                    policy_revision TEXT,
+                    correlation_id TEXT,
+                    safe_summary TEXT NOT NULL
+                 );"
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO operations(operation_id,idempotency_key,kind,target,principal,
+                    request_fingerprint,status,created_at_unix_ms,updated_at_unix_ms)
+                 VALUES(?1,?2,'scale_group','payments-workers','operator:test',
+                    'sha256:legacy','pending',10,10)",
+                params![operation_id.to_string(), key.to_string()],
+            ).unwrap();
+        }
+        let ledger = OperationLedger::open(&path).unwrap();
+        let record = ledger.get_operation(operation_id).unwrap().unwrap();
+        assert_eq!(record.idempotency_key, key);
+        assert_eq!(record.status, OperationStatus::Pending);
+        assert!(record.runtime_operation_id.is_none());
+
+        let connection = ledger.lock().unwrap();
+        let version: String = connection.query_row(
+            "SELECT value FROM ledger_meta WHERE key='schema_version'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(version, SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
     fn idempotency_key_cannot_be_reused_for_different_command() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let key = Uuid::new_v4();
