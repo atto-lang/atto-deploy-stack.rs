@@ -365,6 +365,8 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::NO_CONTENT }))
         .route("/", get(crate::ui::index))
+        .route("/assets/console.css", get(crate::ui::console_css))
+        .route("/assets/console.js", get(crate::ui::console_js))
         .nest("/api/v1", api)
         .with_state(state)
 }
