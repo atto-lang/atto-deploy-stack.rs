@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::require_bearer,
-    ledger::{OperationIntent, OperationRecord, OperationStatus},
+    ledger::{AuditPage, OperationIntent, OperationRecord, OperationStatus},
     runtime::{RuntimeOperations, RuntimeTarget},
 };
 
@@ -263,6 +263,47 @@ async fn deploy(
     }
 }
 
+#[derive(Deserialize)]
+struct AuditEventsQuery {
+    before_sequence: Option<i64>,
+    limit: Option<u16>,
+}
+
+async fn get_operation(
+    State(state): State<AppState>,
+    Path(operation_id): Path<Uuid>,
+) -> Result<Json<OperationRecord>, ApiError> {
+    let ledger = state.ledger.clone();
+    let operation = tokio::task::spawn_blocking(move || ledger.get_operation(operation_id))
+        .await
+        .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?
+        .map_err(ledger_failure)?;
+    operation.map(Json).ok_or_else(|| {
+        ApiError(StatusCode::NOT_FOUND, "unknown operation ID".into(), false)
+    })
+}
+
+async fn list_audit_events(
+    State(state): State<AppState>,
+    Query(query): Query<AuditEventsQuery>,
+) -> Result<Json<AuditPage>, ApiError> {
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return Err(bad_request("audit page limit must be between 1 and 500"));
+    }
+    if query.before_sequence.is_some_and(|sequence| sequence <= 0) {
+        return Err(bad_request("before_sequence must be a positive sequence"));
+    }
+    let ledger = state.ledger.clone();
+    let page = tokio::task::spawn_blocking(move || {
+        ledger.list_audit(query.before_sequence, limit)
+    })
+    .await
+    .map_err(|error| ledger_failure(anyhow::anyhow!("ledger worker failed: {error}")))?
+    .map_err(ledger_failure)?;
+    Ok(Json(page))
+}
+
 async fn restart_actor(
     State(state): State<AppState>,
     Path((process_id, actor_id)): Path<(Uuid, Uuid)>,
@@ -308,6 +349,8 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
         .route("/processes/{process_id}/groups/{group}/scale", post(scale_group))
         .route("/processes/{process_id}/deployments", post(deploy))
         .route("/processes/{process_id}/actors/{actor_id}/restart", post(restart_actor))
+        .route("/operations/{operation_id}", get(get_operation))
+        .route("/audit/events", get(list_audit_events))
         .layer(middleware::from_fn_with_state(token, require_bearer));
 
     Router::new()
