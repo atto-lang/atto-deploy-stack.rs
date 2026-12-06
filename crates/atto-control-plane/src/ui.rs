@@ -46,3 +46,43 @@ pub async fn app_js() -> impl IntoResponse {
     );
     (headers, include_str!("../assets/app.js"))
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn console_document_uses_same_origin_script_policy() {
+        let response = index().await.into_response();
+        let policy = response
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(policy.contains("script-src 'self'"));
+        assert!(!policy.contains("script-src 'unsafe-inline'"));
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store"
+        );
+    }
+
+    #[tokio::test]
+    async fn javascript_asset_is_non_cacheable_and_nosniff() {
+        let response = app_js().await.into_response();
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store"
+        );
+        assert_eq!(
+            response.headers()["x-content-type-options"],
+            "nosniff"
+        );
+    }
+}
