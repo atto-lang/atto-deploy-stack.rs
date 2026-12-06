@@ -1,0 +1,551 @@
+//! Durable, append-only operation and audit ledger.
+//!
+//! SQLite writes use WAL + synchronous=FULL. Callers should use
+//! `tokio::task::spawn_blocking` around this synchronous API so disk I/O never
+//! blocks an async executor worker. Secrets and raw request bodies are
+//! intentionally not accepted by this module; persist only reviewed summaries.
+
+use std::{
+    path::Path,
+    sync::{Mutex, MutexGuard},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, anyhow, bail};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const SCHEMA_VERSION: i64 = 1;
+const MAX_SUMMARY_BYTES: usize = 512;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationStatus {
+    Pending,
+    Accepted,
+    Running,
+    Converged,
+    Failed,
+}
+
+impl OperationStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Running => "running",
+            Self::Converged => "converged",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(value: &str) -> anyhow::Result<Self> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "accepted" => Ok(Self::Accepted),
+            "running" => Ok(Self::Running),
+            "converged" => Ok(Self::Converged),
+            "failed" => Ok(Self::Failed),
+            other => bail!("unknown operation status: {other}"),
+        }
+    }
+
+    fn allows(&self, next: &Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Pending, Self::Accepted)
+                | (Self::Pending, Self::Failed)
+                | (Self::Accepted, Self::Running)
+                | (Self::Accepted, Self::Converged)
+                | (Self::Accepted, Self::Failed)
+                | (Self::Running, Self::Converged)
+                | (Self::Running, Self::Failed)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationRecord {
+    pub operation_id: Uuid,
+    pub idempotency_key: Uuid,
+    pub kind: String,
+    pub target: String,
+    pub principal: String,
+    pub request_fingerprint: String,
+    pub status: OperationStatus,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
+    pub failure_code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OperationIntent {
+    pub idempotency_key: Uuid,
+    pub kind: String,
+    pub target: String,
+    pub principal: String,
+    /// Stable digest of the normalized, non-secret command fields.
+    pub request_fingerprint: String,
+    /// Human-readable allowlisted summary; never pass raw request JSON here.
+    pub safe_summary: String,
+    pub correlation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditEvent {
+    pub sequence: i64,
+    pub event_id: Uuid,
+    pub occurred_at_unix_ms: u64,
+    pub operation_id: Option<Uuid>,
+    pub principal: String,
+    pub action: String,
+    pub target: String,
+    pub decision: String,
+    pub reason_code: Option<String>,
+    pub policy_revision: Option<String>,
+    pub correlation_id: Option<String>,
+    pub safe_summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditPage {
+    pub events: Vec<AuditEvent>,
+    pub next_cursor: Option<i64>,
+}
+
+pub struct OperationLedger {
+    connection: Mutex<Connection>,
+}
+
+impl OperationLedger {
+    /// Open or create a durable ledger at `path`. Parent directories must
+    /// already exist so deployment setup remains explicit.
+    pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let connection = Connection::open(path).context("open operation ledger database")?;
+        Self::initialize(connection)
+    }
+
+    /// In-memory ledger for unit tests and ephemeral local development only.
+    pub fn open_in_memory() -> anyhow::Result<Self> {
+        Self::initialize(Connection::open_in_memory().context("open in-memory ledger")?)
+    }
+
+    fn initialize(connection: Connection) -> anyhow::Result<Self> {
+        connection.busy_timeout(std::time::Duration::from_secs(3))?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        connection.pragma_update(None, "foreign_keys", "ON")?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ledger_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS operations (
+                operation_id TEXT PRIMARY KEY,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                principal TEXT NOT NULL,
+                request_fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN
+                    ('pending','accepted','running','converged','failed')),
+                created_at_unix_ms INTEGER NOT NULL,
+                updated_at_unix_ms INTEGER NOT NULL,
+                failure_code TEXT
+            );
+            CREATE TABLE IF NOT EXISTS audit_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                occurred_at_unix_ms INTEGER NOT NULL,
+                operation_id TEXT REFERENCES operations(operation_id),
+                principal TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                reason_code TEXT,
+                policy_revision TEXT,
+                correlation_id TEXT,
+                safe_summary TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS audit_events_time_idx
+                ON audit_events(occurred_at_unix_ms DESC, sequence DESC);
+            CREATE INDEX IF NOT EXISTS audit_events_operation_idx
+                ON audit_events(operation_id, sequence);"
+        )?;
+        let version: Option<String> = connection.query_row(
+            "SELECT value FROM ledger_meta WHERE key='schema_version'",
+            [],
+            |row| row.get(0),
+        ).optional()?;
+        match version {
+            Some(value) if value.parse::<i64>()? == SCHEMA_VERSION => {}
+            Some(value) => bail!("unsupported ledger schema version {value}"),
+            None => {
+                connection.execute(
+                    "INSERT INTO ledger_meta(key,value) VALUES('schema_version',?1)",
+                    [SCHEMA_VERSION.to_string()],
+                )?;
+            }
+        }
+        Ok(Self { connection: Mutex::new(connection) })
+    }
+
+    fn lock(&self) -> anyhow::Result<MutexGuard<'_, Connection>> {
+        self.connection.lock().map_err(|_| anyhow!("operation ledger mutex poisoned"))
+    }
+
+    /// Atomically stores the operation intent and its audit event.
+    /// Retrying the same idempotency key and identical command returns the
+    /// original operation. Reusing the key for a different command is rejected.
+    pub fn record_intent(&self, intent: &OperationIntent) -> anyhow::Result<(OperationRecord, bool)> {
+        validate_field("kind", &intent.kind, 128)?;
+        validate_field("target", &intent.target, 256)?;
+        validate_field("principal", &intent.principal, 256)?;
+        validate_field("request fingerprint", &intent.request_fingerprint, 128)?;
+        validate_summary(&intent.safe_summary)?;
+        if let Some(value) = &intent.correlation_id {
+            validate_field("correlation ID", value, 128)?;
+        }
+
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let existing: Option<OperationRecord> = tx.query_row(
+            "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
+                    status,created_at_unix_ms,updated_at_unix_ms,failure_code
+             FROM operations WHERE idempotency_key=?1",
+            [intent.idempotency_key.to_string()],
+            row_to_operation,
+        ).optional()?;
+
+        if let Some(record) = existing {
+            if record.kind != intent.kind
+                || record.target != intent.target
+                || record.principal != intent.principal
+                || record.request_fingerprint != intent.request_fingerprint
+            {
+                bail!("idempotency key was already used for a different command");
+            }
+            tx.commit()?;
+            return Ok((record, true));
+        }
+
+        let now = now_ms()?;
+        let operation_id = Uuid::new_v4();
+        tx.execute(
+            "INSERT INTO operations(operation_id,idempotency_key,kind,target,principal,
+                request_fingerprint,status,created_at_unix_ms,updated_at_unix_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,'pending',?7,?7)",
+            params![
+                operation_id.to_string(), intent.idempotency_key.to_string(),
+                intent.kind, intent.target, intent.principal, intent.request_fingerprint,
+                now as i64
+            ],
+        )?;
+        insert_event(
+            &tx, Some(operation_id), &intent.principal, "operation.intent",
+            &intent.target, "recorded", None, None,
+            intent.correlation_id.as_deref(), &intent.safe_summary, now,
+        )?;
+        tx.commit()?;
+
+        Ok((OperationRecord {
+            operation_id,
+            idempotency_key: intent.idempotency_key,
+            kind: intent.kind.clone(),
+            target: intent.target.clone(),
+            principal: intent.principal.clone(),
+            request_fingerprint: intent.request_fingerprint.clone(),
+            status: OperationStatus::Pending,
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+            failure_code: None,
+        }, false))
+    }
+
+    /// Records a legal state transition and its audit event in one transaction.
+    pub fn transition(
+        &self,
+        operation_id: Uuid,
+        next: OperationStatus,
+        decision: &str,
+        reason_code: Option<&str>,
+        safe_summary: &str,
+    ) -> anyhow::Result<OperationRecord> {
+        validate_field("decision", decision, 64)?;
+        if let Some(code) = reason_code {
+            validate_field("reason code", code, 128)?;
+        }
+        validate_summary(safe_summary)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let current = load_operation(&tx, operation_id)?
+            .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
+        if !current.status.allows(&next) {
+            bail!("illegal operation transition: {} -> {}", current.status.as_str(), next.as_str());
+        }
+        let now = now_ms()?;
+        tx.execute(
+            "UPDATE operations SET status=?1,updated_at_unix_ms=?2,failure_code=?3
+             WHERE operation_id=?4",
+            params![next.as_str(), now as i64, reason_code, operation_id.to_string()],
+        )?;
+        insert_event(
+            &tx, Some(operation_id), &current.principal, "operation.transition",
+            &current.target, decision, reason_code, None, None, safe_summary, now,
+        )?;
+        tx.commit()?;
+
+        let mut updated = current;
+        updated.status = next;
+        updated.updated_at_unix_ms = now;
+        updated.failure_code = reason_code.map(str::to_owned);
+        Ok(updated)
+    }
+
+    /// Adds a non-operation audit event. This API accepts only curated fields,
+    /// not arbitrary JSON or headers that could contain credentials.
+    pub fn append_audit(
+        &self,
+        principal: &str,
+        action: &str,
+        target: &str,
+        decision: &str,
+        reason_code: Option<&str>,
+        policy_revision: Option<&str>,
+        correlation_id: Option<&str>,
+        safe_summary: &str,
+    ) -> anyhow::Result<()> {
+        validate_field("principal", principal, 256)?;
+        validate_field("action", action, 128)?;
+        validate_field("target", target, 256)?;
+        validate_field("decision", decision, 64)?;
+        validate_summary(safe_summary)?;
+        let connection = self.lock()?;
+        insert_event(
+            &connection, None, principal, action, target, decision, reason_code,
+            policy_revision, correlation_id, safe_summary, now_ms()?,
+        )
+    }
+
+    pub fn get_operation(&self, operation_id: Uuid) -> anyhow::Result<Option<OperationRecord>> {
+        let connection = self.lock()?;
+        connection.query_row(
+            "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
+                    status,created_at_unix_ms,updated_at_unix_ms,failure_code
+             FROM operations WHERE operation_id=?1",
+            [operation_id.to_string()],
+            row_to_operation,
+        ).optional().map_err(Into::into)
+    }
+
+    /// Returns newest-first bounded audit events. The cursor is the last
+    /// sequence returned; callers pass it as `before_sequence` for the next page.
+    pub fn list_audit(&self, before_sequence: Option<i64>, limit: u16) -> anyhow::Result<AuditPage> {
+        if !(1..=500).contains(&limit) {
+            bail!("audit page limit must be between 1 and 500");
+        }
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT sequence,event_id,occurred_at_unix_ms,operation_id,principal,action,
+                    target,decision,reason_code,policy_revision,correlation_id,safe_summary
+             FROM audit_events
+             WHERE (?1 IS NULL OR sequence < ?1)
+             ORDER BY sequence DESC LIMIT ?2"
+        )?;
+        let mut events = statement.query_map(
+            params![before_sequence, i64::from(limit) + 1],
+            row_to_event,
+        )?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = events.len() > usize::from(limit);
+        if has_more {
+            events.pop();
+        }
+        let next_cursor = if has_more { events.last().map(|event| event.sequence) } else { None };
+        Ok(AuditPage { events, next_cursor })
+    }
+}
+
+fn validate_field(name: &str, value: &str, max: usize) -> anyhow::Result<()> {
+    if value.trim().is_empty() || value.len() > max || value.chars().any(char::is_control) {
+        bail!("invalid {name}");
+    }
+    Ok(())
+}
+
+fn validate_summary(value: &str) -> anyhow::Result<()> {
+    if value.len() > MAX_SUMMARY_BYTES || value.chars().any(char::is_control) {
+        bail!("audit summary must be at most {MAX_SUMMARY_BYTES} bytes and contain no control characters");
+    }
+    Ok(())
+}
+
+fn now_ms() -> anyhow::Result<u64> {
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH)
+        .context("system clock is before Unix epoch")?;
+    u64::try_from(duration.as_millis()).context("timestamp overflow")
+}
+
+fn insert_event(
+    tx: &Transaction<'_>,
+    operation_id: Option<Uuid>,
+    principal: &str,
+    action: &str,
+    target: &str,
+    decision: &str,
+    reason_code: Option<&str>,
+    policy_revision: Option<&str>,
+    correlation_id: Option<&str>,
+    safe_summary: &str,
+    occurred_at: u64,
+) -> anyhow::Result<()> {
+    tx.execute(
+        "INSERT INTO audit_events(event_id,occurred_at_unix_ms,operation_id,principal,
+            action,target,decision,reason_code,policy_revision,correlation_id,safe_summary)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            Uuid::new_v4().to_string(), occurred_at as i64,
+            operation_id.map(|id| id.to_string()), principal, action, target, decision,
+            reason_code, policy_revision, correlation_id, safe_summary
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_operation(tx: &Transaction<'_>, operation_id: Uuid) -> anyhow::Result<Option<OperationRecord>> {
+    tx.query_row(
+        "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
+                status,created_at_unix_ms,updated_at_unix_ms,failure_code
+         FROM operations WHERE operation_id=?1",
+        [operation_id.to_string()],
+        row_to_operation,
+    ).optional().map_err(Into::into)
+}
+
+fn row_to_operation(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord> {
+    let operation_id: String = row.get(0)?;
+    let idempotency_key: String = row.get(1)?;
+    let status: String = row.get(6)?;
+    let created_at: i64 = row.get(7)?;
+    let updated_at: i64 = row.get(8)?;
+    Ok(OperationRecord {
+        operation_id: Uuid::parse_str(&operation_id).map_err(to_sql_error)?,
+        idempotency_key: Uuid::parse_str(&idempotency_key).map_err(to_sql_error)?,
+        kind: row.get(2)?,
+        target: row.get(3)?,
+        principal: row.get(4)?,
+        request_fingerprint: row.get(5)?,
+        status: OperationStatus::parse(&status).map_err(to_sql_error)?,
+        created_at_unix_ms: created_at as u64,
+        updated_at_unix_ms: updated_at as u64,
+        failure_code: row.get(9)?,
+    })
+}
+
+fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEvent> {
+    let event_id: String = row.get(1)?;
+    let operation_id: Option<String> = row.get(3)?;
+    Ok(AuditEvent {
+        sequence: row.get(0)?,
+        event_id: Uuid::parse_str(&event_id).map_err(to_sql_error)?,
+        occurred_at_unix_ms: row.get::<_, i64>(2)? as u64,
+        operation_id: operation_id.map(|value| Uuid::parse_str(&value).map_err(to_sql_error)).transpose()?,
+        principal: row.get(4)?,
+        action: row.get(5)?,
+        target: row.get(6)?,
+        decision: row.get(7)?,
+        reason_code: row.get(8)?,
+        policy_revision: row.get(9)?,
+        correlation_id: row.get(10)?,
+        safe_summary: row.get(11)?,
+    })
+}
+
+fn to_sql_error(error: impl std::fmt::Display) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0, rusqlite::types::Type::Text, Box::new(std::io::Error::other(error.to_string())),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn intent(key: Uuid) -> OperationIntent {
+        OperationIntent {
+            idempotency_key: key,
+            kind: "scale_group".into(),
+            target: "payments-workers".into(),
+            principal: "operator:test".into(),
+            request_fingerprint: "sha256:fixture-command".into(),
+            safe_summary: "Set payments-workers desired replicas to 4".into(),
+            correlation_id: Some("trace-test-1".into()),
+        }
+    }
+
+    #[test]
+    fn intent_is_durable_across_reopen_and_retry_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("operations.sqlite");
+        let key = Uuid::new_v4();
+        let first_id;
+        {
+            let ledger = OperationLedger::open(&path).unwrap();
+            let (record, duplicate) = ledger.record_intent(&intent(key)).unwrap();
+            assert!(!duplicate);
+            first_id = record.operation_id;
+            let (_, duplicate) = ledger.record_intent(&intent(key)).unwrap();
+            assert!(duplicate);
+        }
+        {
+            let ledger = OperationLedger::open(&path).unwrap();
+            let record = ledger.get_operation(first_id).unwrap().unwrap();
+            assert_eq!(record.status, OperationStatus::Pending);
+            assert_eq!(record.idempotency_key, key);
+            let page = ledger.list_audit(None, 10).unwrap();
+            assert_eq!(page.events.len(), 1);
+        }
+    }
+
+    #[test]
+    fn idempotency_key_cannot_be_reused_for_different_command() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let key = Uuid::new_v4();
+        ledger.record_intent(&intent(key)).unwrap();
+        let mut different = intent(key);
+        different.request_fingerprint = "sha256:different-command".into();
+        assert!(ledger.record_intent(&different).is_err());
+    }
+
+    #[test]
+    fn transitions_are_monotonic_and_terminal_states_cannot_reopen() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
+        ledger.transition(record.operation_id, OperationStatus::Accepted, "accepted", None, "Runtime accepted operation").unwrap();
+        ledger.transition(record.operation_id, OperationStatus::Running, "running", None, "Runtime is reconciling desired replicas").unwrap();
+        ledger.transition(record.operation_id, OperationStatus::Converged, "converged", None, "Ready replicas match desired replicas").unwrap();
+        assert!(ledger.transition(record.operation_id, OperationStatus::Running, "running", None, "reopened").is_err());
+    }
+
+    #[test]
+    fn audit_pagination_is_bounded_and_newest_first() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        for i in 0..3 {
+            ledger.append_audit("operator:test", "config.changed", "service-a", "recorded", None, None, None, &format!("change {i}")).unwrap();
+        }
+        let first = ledger.list_audit(None, 2).unwrap();
+        assert_eq!(first.events.len(), 2);
+        assert!(first.events[0].sequence > first.events[1].sequence);
+        let second = ledger.list_audit(first.next_cursor, 2).unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert!(second.next_cursor.is_none());
+        assert!(ledger.list_audit(None, 501).is_err());
+    }
+
+    #[test]
+    fn summaries_are_bounded_and_control_characters_are_rejected() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        assert!(ledger.append_audit("operator:test", "config.changed", "service-a", "recorded", None, None, None, &"x".repeat(MAX_SUMMARY_BYTES + 1)).is_err());
+        assert!(ledger.append_audit("operator:test", "config.changed", "service-a", "recorded", None, None, None, "bad\nsummary").is_err());
+    }
+}
