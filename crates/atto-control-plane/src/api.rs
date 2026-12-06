@@ -417,9 +417,7 @@ mod tests {
             next_cursor: None,
             total_estimate: Some(0),
         };
-        assert!(
-            validate_actor_page(&target, Uuid::new_v4(), page, 10).is_err()
-        );
+        assert!(validate_actor_page(&target, page.process_generation, page, 10).is_err());
     }
 
     fn sample_actor(actor_id: Uuid, generation: u64) -> atto_control_protocol::ActorSnapshot {
@@ -454,6 +452,49 @@ mod tests {
     }
 
     #[test]
+    fn actor_pages_reject_stale_process_incarnations() {
+        let process_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            process_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        let old_generation = Uuid::new_v4();
+        let current_generation = Uuid::new_v4();
+        let page = ActorPage {
+            api_version: API_VERSION,
+            process_id: ProcessId(process_id),
+            process_generation: old_generation,
+            sampled_at_unix_ms: 1,
+            actors: Vec::new(),
+            next_cursor: None,
+            total_estimate: Some(0),
+        };
+        assert!(validate_actor_page(&target, current_generation, page, 10).is_err());
+    }
+
+    #[test]
+    fn actor_pages_accept_the_current_process_incarnation() {
+        let process_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            process_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        let process_generation = Uuid::new_v4();
+        let page = ActorPage {
+            api_version: API_VERSION,
+            process_id: ProcessId(process_id),
+            process_generation,
+            sampled_at_unix_ms: 1,
+            actors: Vec::new(),
+            next_cursor: None,
+            total_estimate: Some(0),
+        };
+        assert!(validate_actor_page(&target, process_generation, page, 10).is_ok());
+    }
+
+    #[test]
     fn actor_pages_reject_duplicate_actor_generations() {
         let process_id = Uuid::new_v4();
         let target = RuntimeTarget::new(
@@ -462,18 +503,17 @@ mod tests {
             "runtime-secret".to_owned(),
         );
         let actor_id = Uuid::new_v4();
+        let process_generation = Uuid::new_v4();
         let page = ActorPage {
             api_version: API_VERSION,
             process_id: ProcessId(process_id),
-            process_generation: Uuid::new_v4(),
+            process_generation,
             sampled_at_unix_ms: 1,
             actors: vec![sample_actor(actor_id, 1), sample_actor(actor_id, 1)],
             next_cursor: None,
             total_estimate: Some(1),
         };
-        assert!(
-            validate_actor_page(&target, Uuid::new_v4(), page, 10).is_err()
-        );
+        assert!(validate_actor_page(&target, process_generation, page, 10).is_err());
     }
 
     #[test]
@@ -486,17 +526,17 @@ mod tests {
         );
         let mut actor = sample_actor(Uuid::new_v4(), 1);
         actor.memory.freed_total_bytes = actor.memory.allocated_total_bytes + 1;
+        let process_generation = Uuid::new_v4();
         let page = ActorPage {
             api_version: API_VERSION,
             process_id: ProcessId(process_id),
+            process_generation,
             sampled_at_unix_ms: 1,
             actors: vec![actor],
             next_cursor: None,
             total_estimate: Some(1),
         };
-        assert!(
-            validate_actor_page(&target, Uuid::new_v4(), page, 10).is_err()
-        );
+        assert!(validate_actor_page(&target, process_generation, page, 10).is_err());
     }
 
     #[test]
@@ -507,16 +547,16 @@ mod tests {
             url::Url::parse("http://127.0.0.1:7444/").unwrap(),
             "runtime-secret".to_owned(),
         );
+        let process_generation = Uuid::new_v4();
         let page = ActorPage {
             api_version: API_VERSION,
             process_id: ProcessId(process_id),
+            process_generation,
             sampled_at_unix_ms: 1,
             actors: Vec::new(),
             next_cursor: Some("x".repeat(1025)),
             total_estimate: Some(0),
         };
-        assert!(
-            validate_actor_page(&target, Uuid::new_v4(), page, 10).is_err()
-        );
+        assert!(validate_actor_page(&target, process_generation, page, 10).is_err());
     }
 }
