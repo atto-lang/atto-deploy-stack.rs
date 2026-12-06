@@ -28,4 +28,9 @@ The same control API is intended for the console, CLI, and SDKs. The web console
 
 This repository is being bootstrapped. The first milestone is the typed process-management contract and a usable local operator console. Distributed placement, rollout orchestration, durable desired state, and autoscaling follow only after runtime capabilities are specified and tested.
 
-See [docs/architecture.md](docs/architecture.md) and [docs/runtime-protocol.md](docs/runtime-protocol.md).
+## Operations roadmap
+
+- [Architecture](docs/architecture.md)
+- [Runtime control protocol v1](docs/runtime-protocol.md)
+- [Operational observability, SLOs, and audit trail v1 proposal](docs/proposals/operational-observability-slo-audit-v1.md)
+- [Failure-domain placement and live actor upgrades proposal](docs/proposals/nonstop-fault-tolerance-v1.md)
