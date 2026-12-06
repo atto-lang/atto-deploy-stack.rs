@@ -12,7 +12,7 @@ use std::{
 };
 
 use anyhow::{Context, anyhow, bail};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -171,7 +171,13 @@ impl OperationLedger {
             CREATE INDEX IF NOT EXISTS audit_events_time_idx
                 ON audit_events(occurred_at_unix_ms DESC, sequence DESC);
             CREATE INDEX IF NOT EXISTS audit_events_operation_idx
-                ON audit_events(operation_id, sequence);"
+                ON audit_events(operation_id, sequence);
+            CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+                BEFORE UPDATE ON audit_events
+                BEGIN SELECT RAISE(ABORT, 'audit_events is append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+                BEFORE DELETE ON audit_events
+                BEGIN SELECT RAISE(ABORT, 'audit_events is append-only'); END;"
         )?;
         let version: Option<String> = connection.query_row(
             "SELECT value FROM ledger_meta WHERE key='schema_version'",
@@ -321,6 +327,15 @@ impl OperationLedger {
         validate_field("target", target, 256)?;
         validate_field("decision", decision, 64)?;
         validate_summary(safe_summary)?;
+        for (name, value, max) in [
+            ("reason code", reason_code, 128),
+            ("policy revision", policy_revision, 128),
+            ("correlation ID", correlation_id, 128),
+        ] {
+            if let Some(value) = value {
+                validate_field(name, value, max)?;
+            }
+        }
         let connection = self.lock()?;
         insert_event(
             &connection, None, principal, action, target, decision, reason_code,
