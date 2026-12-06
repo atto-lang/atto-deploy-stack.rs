@@ -142,7 +142,7 @@ pub struct ScaleGroupRequest {
     pub api_version: u16,
     pub desired_replicas: u32,
     /// Optimistic concurrency guard against scaling from a stale console view.
-    pub expected_generation: Option<u64>,
+    pub expected_generation: u64,
     /// Runtime deduplicates retries with the same key.
     pub idempotency_key: Uuid,
 }
@@ -231,7 +231,7 @@ mod tests {
         let value = ScaleGroupRequest {
             api_version: API_VERSION,
             desired_replicas: 12,
-            expected_generation: Some(7),
+            expected_generation: 7,
             idempotency_key: Uuid::nil(),
         };
         let encoded = serde_json::to_string(&value).unwrap();
