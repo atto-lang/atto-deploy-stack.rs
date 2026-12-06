@@ -27,7 +27,6 @@ pub enum OperationStatus {
     Running,
     Converged,
     Failed,
-    DispatchUnknown,
 }
 
 impl OperationStatus {
@@ -38,7 +37,6 @@ impl OperationStatus {
             Self::Running => "running",
             Self::Converged => "converged",
             Self::Failed => "failed",
-            Self::DispatchUnknown => "dispatch_unknown",
         }
     }
 
@@ -49,7 +47,6 @@ impl OperationStatus {
             "running" => Ok(Self::Running),
             "converged" => Ok(Self::Converged),
             "failed" => Ok(Self::Failed),
-            "dispatch_unknown" => Ok(Self::DispatchUnknown),
             other => bail!("unknown operation status: {other}"),
         }
     }
@@ -59,14 +56,11 @@ impl OperationStatus {
             (self, next),
             (Self::Pending, Self::Accepted)
                 | (Self::Pending, Self::Failed)
-                | (Self::Pending, Self::DispatchUnknown)
                 | (Self::Accepted, Self::Running)
                 | (Self::Accepted, Self::Converged)
                 | (Self::Accepted, Self::Failed)
                 | (Self::Running, Self::Converged)
                 | (Self::Running, Self::Failed)
-                | (Self::DispatchUnknown, Self::Accepted)
-                | (Self::DispatchUnknown, Self::Failed)
         )
     }
 }
@@ -158,7 +152,7 @@ impl OperationLedger {
                 principal TEXT NOT NULL,
                 request_fingerprint TEXT NOT NULL,
                 status TEXT NOT NULL CHECK(status IN
-                    ('pending','accepted','running','converged','failed','dispatch_unknown')),
+                    ('pending','accepted','running','converged','failed')),
                 created_at_unix_ms INTEGER NOT NULL,
                 updated_at_unix_ms INTEGER NOT NULL,
                 failure_code TEXT,
@@ -394,6 +388,40 @@ impl OperationLedger {
         updated.runtime_operation_id = Some(runtime_operation_id);
         updated.runtime_accepted_at_unix_ms = Some(accepted_at_unix_ms);
         updated.runtime_message = Some(message.to_owned());
+        Ok(updated)
+    }
+
+    /// Records a transport/timeout ambiguity without declaring success or failure.
+    /// The operation remains Pending so a retry can safely reuse the same key.
+    pub fn record_dispatch_unknown(
+        &self,
+        operation_id: Uuid,
+        reason_code: &str,
+        safe_summary: &str,
+    ) -> anyhow::Result<OperationRecord> {
+        validate_field("reason code", reason_code, 128)?;
+        validate_summary(safe_summary)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let current = load_operation(&tx, operation_id)?
+            .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
+        if current.status != OperationStatus::Pending {
+            bail!("only pending operations may record an uncertain dispatch");
+        }
+        let now = now_ms()?;
+        tx.execute(
+            "UPDATE operations SET updated_at_unix_ms=?1,failure_code=?2 WHERE operation_id=?3",
+            params![now as i64, reason_code, operation_id.to_string()],
+        )?;
+        insert_event(
+            &tx, Some(operation_id), &current.principal,
+            "operation.dispatch_unknown", &current.target, "unknown",
+            Some(reason_code), None, None, safe_summary, now,
+        )?;
+        tx.commit()?;
+        let mut updated = current;
+        updated.updated_at_unix_ms = now;
+        updated.failure_code = Some(reason_code.to_owned());
         Ok(updated)
     }
 
