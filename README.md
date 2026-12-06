@@ -43,3 +43,10 @@ A durable intent means the control plane recorded the requested action; it does 
 - [Runtime control protocol v1](docs/runtime-protocol.md)
 - [Operational observability, SLOs, and audit trail v1 proposal](docs/proposals/operational-observability-slo-audit-v1.md)
 - [Failure-domain placement and live actor upgrades proposal](docs/proposals/nonstop-fault-tolerance-v1.md)
+
+
+## Operator console: actors, operations, and audit
+
+The local console renders process snapshots, actor-group capacity, cursor-paginated actor detail, recent control-plane operations, and append-only audit events. Actor data is fetched from the bounded actor-page endpoint; it is not inferred from process snapshots. Operation rows correlate the control-plane operation ID with the runtime operation ID and show the recorded lifecycle status. Audit rows show the principal label, action, target, decision, and safe summary.
+
+The local MVP still uses a shared operator bearer token. A console session is not an individual user identity, and the interface must not be used as a substitute for RBAC or tenant authorization.
