@@ -1,12 +1,13 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, bail};
 use url::Url;
 use uuid::Uuid;
 
-use crate::{ledger::OperationLedger, runtime::{RuntimeRegistry, RuntimeTarget}};
-use std::path::PathBuf;
-
+use crate::{
+    ledger::OperationLedger,
+    runtime::{RuntimeRegistry, RuntimeTarget},
+};
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub operator_token: String,
@@ -25,7 +26,9 @@ impl Config {
         if !bind_addr.ip().is_loopback()
             && !matches!(std::env::var("ATTO_CONTROL_ALLOW_REMOTE").as_deref(), Ok("true"))
         {
-            bail!("remote bind refused: set ATTO_CONTROL_ALLOW_REMOTE=true and terminate TLS in a trusted proxy");
+            bail!(
+                "remote bind refused: set ATTO_CONTROL_ALLOW_REMOTE=true and terminate TLS in a trusted proxy"
+            );
         }
 
         let operator_token = std::env::var("ATTO_CONTROL_TOKEN")
@@ -35,7 +38,9 @@ impl Config {
         }
 
         let runtime_token = std::env::var("ATTO_RUNTIME_TOKEN")
-            .context("ATTO_RUNTIME_TOKEN is required (use a separate credential from the operator token)")?;
+            .context(
+                "ATTO_RUNTIME_TOKEN is required (use a separate credential from the operator token)",
+            )?;
         if runtime_token.len() < 32 {
             bail!("ATTO_RUNTIME_TOKEN must contain at least 32 bytes");
         }
@@ -49,7 +54,8 @@ impl Config {
                 let (id, endpoint) = entry
                     .split_once('=')
                     .context("runtime entries must use process-uuid=https://host:port/")?;
-                let id = Uuid::parse_str(id.trim()).context("invalid process UUID in ATTO_RUNTIME_ENDPOINTS")?;
+                let id = Uuid::parse_str(id.trim())
+                    .context("invalid process UUID in ATTO_RUNTIME_ENDPOINTS")?;
                 let endpoint = Url::parse(endpoint.trim()).context("invalid runtime endpoint URL")?;
                 validate_runtime_url(&endpoint)?;
                 registry.insert(RuntimeTarget::new(id, endpoint, runtime_token.clone()));
@@ -75,7 +81,11 @@ impl Config {
 }
 
 fn validate_runtime_url(url: &Url) -> anyhow::Result<()> {
-    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         bail!("runtime URL must not contain credentials, query parameters, or fragments");
     }
     let loopback = url.host_str().is_some_and(|host| {
