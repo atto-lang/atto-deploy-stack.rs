@@ -204,7 +204,10 @@ impl OperationLedger {
     /// Atomically stores the operation intent and its audit event.
     /// Retrying the same idempotency key and identical command returns the
     /// original operation. Reusing the key for a different command is rejected.
-    pub fn record_intent(&self, intent: &OperationIntent) -> anyhow::Result<(OperationRecord, bool)> {
+    pub fn record_intent(
+        &self,
+        intent: &OperationIntent,
+    ) -> anyhow::Result<(OperationRecord, bool)> {
         validate_field("kind", &intent.kind, 128)?;
         validate_field("target", &intent.target, 256)?;
         validate_field("principal", &intent.principal, 256)?;
@@ -357,7 +360,11 @@ impl OperationLedger {
 
     /// Returns newest-first bounded audit events. The cursor is the last
     /// sequence returned; callers pass it as `before_sequence` for the next page.
-    pub fn list_audit(&self, before_sequence: Option<i64>, limit: u16) -> anyhow::Result<AuditPage> {
+    pub fn list_audit(
+        &self,
+        before_sequence: Option<i64>,
+        limit: u16,
+    ) -> anyhow::Result<AuditPage> {
         if !(1..=500).contains(&limit) {
             bail!("audit page limit must be between 1 and 500");
         }
@@ -391,7 +398,9 @@ fn validate_field(name: &str, value: &str, max: usize) -> anyhow::Result<()> {
 
 fn validate_summary(value: &str) -> anyhow::Result<()> {
     if value.len() > MAX_SUMMARY_BYTES || value.chars().any(char::is_control) {
-        bail!("audit summary must be at most {MAX_SUMMARY_BYTES} bytes and contain no control characters");
+        bail!(
+            "audit summary must be at most {MAX_SUMMARY_BYTES} bytes and contain no control characters"
+        );
     }
     Ok(())
 }
@@ -429,7 +438,10 @@ fn insert_event(
     Ok(())
 }
 
-fn load_operation(tx: &Transaction<'_>, operation_id: Uuid) -> anyhow::Result<Option<OperationRecord>> {
+fn load_operation(
+    tx: &Transaction<'_>,
+    operation_id: Uuid,
+) -> anyhow::Result<Option<OperationRecord>> {
     tx.query_row(
         "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
                 status,created_at_unix_ms,updated_at_unix_ms,failure_code
@@ -466,7 +478,9 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEvent> {
         sequence: row.get(0)?,
         event_id: Uuid::parse_str(&event_id).map_err(to_sql_error)?,
         occurred_at_unix_ms: row.get::<_, i64>(2)? as u64,
-        operation_id: operation_id.map(|value| Uuid::parse_str(&value).map_err(to_sql_error)).transpose()?,
+        operation_id: operation_id
+            .map(|value| Uuid::parse_str(&value).map_err(to_sql_error))
+            .transpose()?,
         principal: row.get(4)?,
         action: row.get(5)?,
         target: row.get(6)?,
@@ -538,17 +552,62 @@ mod tests {
     fn transitions_are_monotonic_and_terminal_states_cannot_reopen() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
-        ledger.transition(record.operation_id, OperationStatus::Accepted, "accepted", None, "Runtime accepted operation").unwrap();
-        ledger.transition(record.operation_id, OperationStatus::Running, "running", None, "Runtime is reconciling desired replicas").unwrap();
-        ledger.transition(record.operation_id, OperationStatus::Converged, "converged", None, "Ready replicas match desired replicas").unwrap();
-        assert!(ledger.transition(record.operation_id, OperationStatus::Running, "running", None, "reopened").is_err());
+        ledger
+            .transition(
+                record.operation_id,
+                OperationStatus::Accepted,
+                "accepted",
+                None,
+                "Runtime accepted operation",
+            )
+            .unwrap();
+        ledger
+            .transition(
+                record.operation_id,
+                OperationStatus::Running,
+                "running",
+                None,
+                "Runtime is reconciling desired replicas",
+            )
+            .unwrap();
+        ledger
+            .transition(
+                record.operation_id,
+                OperationStatus::Converged,
+                "converged",
+                None,
+                "Ready replicas match desired replicas",
+            )
+            .unwrap();
+        assert!(
+            ledger
+                .transition(
+                    record.operation_id,
+                    OperationStatus::Running,
+                    "running",
+                    None,
+                    "reopened",
+                )
+                .is_err()
+        );
     }
 
     #[test]
     fn audit_pagination_is_bounded_and_newest_first() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         for i in 0..3 {
-            ledger.append_audit("operator:test", "config.changed", "service-a", "recorded", None, None, None, &format!("change {i}")).unwrap();
+            ledger
+                .append_audit(
+                    "operator:test",
+                    "config.changed",
+                    "service-a",
+                    "recorded",
+                    None,
+                    None,
+                    None,
+                    &format!("change {i}"),
+                )
+                .unwrap();
         }
         let first = ledger.list_audit(None, 2).unwrap();
         assert_eq!(first.events.len(), 2);
@@ -562,18 +621,68 @@ mod tests {
     #[test]
     fn summaries_are_bounded_and_control_characters_are_rejected() {
         let ledger = OperationLedger::open_in_memory().unwrap();
-        assert!(ledger.append_audit("operator:test", "config.changed", "service-a", "recorded", None, None, None, &"x".repeat(MAX_SUMMARY_BYTES + 1)).is_err());
-        assert!(ledger.append_audit("operator:test", "config.changed", "service-a", "recorded", None, None, None, "bad\nsummary").is_err());
+        assert!(
+            ledger
+                .append_audit(
+                    "operator:test",
+                    "config.changed",
+                    "service-a",
+                    "recorded",
+                    None,
+                    None,
+                    None,
+                    &"x".repeat(MAX_SUMMARY_BYTES + 1),
+                )
+                .is_err()
+        );
+        assert!(
+            ledger
+                .append_audit(
+                    "operator:test",
+                    "config.changed",
+                    "service-a",
+                    "recorded",
+                    None,
+                    None,
+                    None,
+                    "bad\\nsummary",
+                )
+                .is_err()
+        );
     }
 
     #[test]
     fn audit_rows_are_append_only_at_the_database_boundary() {
         let ledger = OperationLedger::open_in_memory().unwrap();
-        ledger.append_audit("operator:test", "config.changed", "service-a", "recorded", None, None, None, "safe summary").unwrap();
+        ledger
+            .append_audit(
+                "operator:test",
+                "config.changed",
+                "service-a",
+                "recorded",
+                None,
+                None,
+                None,
+                "safe summary",
+            )
+            .unwrap();
         let connection = ledger.lock().unwrap();
-        assert!(connection.execute("UPDATE audit_events SET decision='tampered' WHERE sequence=1", []).is_err());
-        assert!(connection.execute("DELETE FROM audit_events WHERE sequence=1", []).is_err());
-        let count: i64 = connection.query_row("SELECT COUNT(*) FROM audit_events", [], |row| row.get(0)).unwrap();
+        assert!(
+            connection
+                .execute(
+                    "UPDATE audit_events SET decision='tampered' WHERE sequence=1",
+                    [],
+                )
+                .is_err()
+        );
+        assert!(
+            connection
+                .execute("DELETE FROM audit_events WHERE sequence=1", [])
+                .is_err()
+        );
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM audit_events", [], |row| row.get(0))
+            .unwrap();
         assert_eq!(count, 1);
     }
 }
