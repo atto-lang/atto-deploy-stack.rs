@@ -337,6 +337,66 @@ impl OperationLedger {
         Ok(updated)
     }
 
+    /// Atomically stores the runtime operation receipt and the accepted transition.
+    /// A retry can return this receipt without dispatching a second logical command.
+    pub fn accept_runtime_operation(
+        &self,
+        operation_id: Uuid,
+        runtime_operation_id: Uuid,
+        accepted_at_unix_ms: u64,
+        message: &str,
+    ) -> anyhow::Result<OperationRecord> {
+        validate_summary(message)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let current = load_operation(&tx, operation_id)?
+            .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
+        if !matches!(current.status, OperationStatus::Pending | OperationStatus::DispatchUnknown) {
+            if current.runtime_operation_id == Some(runtime_operation_id) {
+                tx.commit()?;
+                return Ok(current);
+            }
+            bail!("operation already has a different terminal or accepted runtime receipt");
+        }
+        let now = now_ms()?;
+        tx.execute(
+            "UPDATE operations
+             SET status='accepted',updated_at_unix_ms=?1,failure_code=NULL,
+                 runtime_operation_id=?2,runtime_accepted_at_unix_ms=?3,runtime_message=?4
+             WHERE operation_id=?5",
+            params![
+                now as i64,
+                runtime_operation_id.to_string(),
+                accepted_at_unix_ms as i64,
+                message,
+                operation_id.to_string()
+            ],
+        )?;
+        insert_event(
+            &tx,
+            Some(operation_id),
+            &current.principal,
+            "operation.transition",
+            &current.target,
+            "accepted",
+            None,
+            None,
+            None,
+            "Runtime acknowledged the operation",
+            now,
+        )?;
+        tx.commit()?;
+
+        let mut updated = current;
+        updated.status = OperationStatus::Accepted;
+        updated.updated_at_unix_ms = now;
+        updated.failure_code = None;
+        updated.runtime_operation_id = Some(runtime_operation_id);
+        updated.runtime_accepted_at_unix_ms = Some(accepted_at_unix_ms);
+        updated.runtime_message = Some(message.to_owned());
+        Ok(updated)
+    }
+
     /// Adds a non-operation audit event. This API accepts only curated fields,
     /// not arbitrary JSON or headers that could contain credentials.
     #[allow(clippy::too_many_arguments)]
@@ -488,7 +548,8 @@ fn load_operation(
 ) -> anyhow::Result<Option<OperationRecord>> {
     tx.query_row(
         "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
-                status,created_at_unix_ms,updated_at_unix_ms,failure_code
+                status,created_at_unix_ms,updated_at_unix_ms,failure_code,
+                runtime_operation_id,runtime_accepted_at_unix_ms,runtime_message
          FROM operations WHERE operation_id=?1",
         [operation_id.to_string()],
         row_to_operation,
