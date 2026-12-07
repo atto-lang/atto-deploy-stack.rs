@@ -52,6 +52,12 @@
     <div class="toolbar"><h2>Actors</h2><label>Process <select id="actorProcessFilter"><option value="">No online process</option></select></label><span class="muted">50 per page, ranked by retained memory</span><button id="moreActors" type="button" disabled>Load next page</button></div>
     <table><thead><tr><th>Actor ID / generation</th><th>Type</th><th>Group</th><th>Lifecycle</th><th>Retained</th><th>Mailbox</th><th>CPU time</th><th></th></tr></thead><tbody id="actorRows"><tr><td colspan="8" class="muted">No actor snapshots loaded.</td></tr></tbody></table>
   </section>
+  <section>
+    <div class="toolbar"><h2>Operations and audit</h2><span class="muted">Durable control-plane history; runtime acknowledgement is distinct from convergence</span></div>
+    <table><thead><tr><th>Control operation</th><th>Runtime operation</th><th>Kind</th><th>Target / process generation</th><th>Status</th><th>Updated</th></tr></thead><tbody id="operationRows"><tr><td colspan="6" class="muted">No operations loaded.</td></tr></tbody></table>
+    <h3>Recent audit events</h3>
+    <table><thead><tr><th>Time</th><th>Principal</th><th>Action</th><th>Target</th><th>Decision</th><th>Summary</th></tr></thead><tbody id="auditRows"><tr><td colspan="6" class="muted">No audit events loaded.</td></tr></tbody></table>
+  </section>
 </main>
 <dialog id="tokenDialog">
   <form method="dialog" id="tokenForm">

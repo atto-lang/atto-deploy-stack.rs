@@ -1,17 +1,17 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, bail};
 use url::Url;
 use uuid::Uuid;
 
-use crate::runtime::{RuntimeRegistry, RuntimeTarget};
+use crate::{ledger::OperationLedger, runtime::{RuntimeRegistry, RuntimeTarget}};
 
-#[derive(Clone)]
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub operator_token: String,
     pub runtime_registry: RuntimeRegistry,
     pub request_timeout: Duration,
+    pub operation_ledger: OperationLedger,
 }
 
 impl Config {
@@ -73,11 +73,20 @@ impl Config {
             }
         }
 
+        let ledger_path = PathBuf::from(std::env::var("ATTO_CONTROL_LEDGER_PATH")
+            .unwrap_or_else(|_| "./var/atto-control.sqlite3".to_owned()));
+        if let Some(parent) = ledger_path.parent().filter(|path| !path.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).context("create operation ledger directory")?;
+        }
+        let operation_ledger = OperationLedger::open(&ledger_path)
+            .context("initialize durable operation ledger")?;
+
         Ok(Self {
             bind_addr,
             operator_token,
             runtime_registry: registry,
             request_timeout: Duration::from_secs(3),
+            operation_ledger,
         })
     }
 }

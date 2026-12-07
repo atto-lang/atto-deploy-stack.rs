@@ -62,3 +62,12 @@ The Rust crate `atto-control-protocol` is the source of truth for the initial Ru
 ## Version 2 migration
 
 Protocol v2 is intentionally not wire-compatible with v1 because process-generation preconditions are required fields. The management API path is `/api/v2`; the process-local runtime path is `/__atto/control/v2`. A runtime that has not implemented v2 must fail closed and must not accept v1 lifecycle mutations from the v2 control plane. Mixed-version rollouts require an explicit adapter/compatibility deployment; the v2 console must not silently downgrade.
+
+
+## Durable operation receipts and process incarnation
+
+Every mutation carries the expected process-generation UUID from the latest process snapshot. A runtime must compare it to its current boot generation before accepting the command. A mismatch returns a definitive HTTP 409 and must not perform side effects.
+
+The runtime must also durably bind each idempotency key to the normalized command identity and its operation receipt before applying effects. Repeating the same key with the same command returns the original operation ID and acceptance timestamp. Reusing the key for a different command is rejected without side effects. The control plane records the same process-generation UUID in the operation target and includes it in the SHA-256 request fingerprint.
+
+The control plane distinguishes definitive, non-retryable runtime 4xx rejections from uncertain outcomes such as transport loss, retryable runtime errors, 5xx responses, and malformed success receipts. Uncertain outcomes remain pending and may only be retried with the same idempotency key. Runtime-side durable deduplication must be implemented and tested by each backend before claiming production retry safety.

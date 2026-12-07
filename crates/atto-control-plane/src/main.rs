@@ -19,6 +19,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState::new(
         config.runtime_registry,
         HttpRuntimeClient::new(config.request_timeout)?,
+        config.operation_ledger,
     );
     let app = api::router(state, token);
 
