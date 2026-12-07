@@ -256,7 +256,7 @@ async fn record_runtime_rejection(
 fn is_definitive_runtime_rejection(error: &anyhow::Error) -> Option<u16> {
     error
         .downcast_ref::<RuntimeHttpError>()
-        .filter(|runtime| (400..500).contains(&runtime.status))
+        .filter(|runtime| (400..500).contains(&runtime.status) && !runtime.retryable)
         .map(|runtime| runtime.status)
 }
 
