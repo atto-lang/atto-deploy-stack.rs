@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, fmt::Write as _};
 
 use atto_control_protocol::{
     API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessGeneration,
@@ -15,12 +15,14 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     AppState,
     auth::require_bearer,
-    runtime::{RuntimeOperations, RuntimeTarget},
+    ledger::{AuditPage, OperationIntent, OperationRecord, OperationStatus},
+    runtime::{RuntimeHttpError, RuntimeOperations, RuntimeTarget},
 };
 
 #[derive(Serialize)]
@@ -110,6 +112,152 @@ fn runtime_failure(error: anyhow::Error) -> ApiError {
         format!("{error:#}"),
         true,
     )
+}
+
+
+fn ledger_failure(error: impl std::fmt::Display) -> ApiError {
+    tracing::error!(error = %error, "durable operation ledger failure");
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "operation_ledger_unavailable",
+        "durable operation ledger unavailable; mutation was not acknowledged",
+        true,
+    )
+}
+
+fn command_fingerprint<T: Serialize>(value: &T) -> Result<String, ApiError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|_| bad_request("command could not be normalized for idempotency"))?;
+    let digest = Sha256::digest(bytes);
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut encoded, "{byte:02x}");
+    }
+    Ok(encoded)
+}
+
+async fn record_intent(
+    state: &AppState,
+    intent: OperationIntent,
+) -> Result<(OperationRecord, bool), ApiError> {
+    let ledger = state.ledger.clone();
+    tokio::task::spawn_blocking(move || ledger.record_intent(&intent))
+        .await
+        .map_err(ledger_failure)?
+        .map_err(|error| {
+            if error.to_string().contains("idempotency key was already used for a different command") {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "idempotency_key_conflict",
+                    "idempotency key already identifies a different command",
+                    false,
+                )
+            } else {
+                ledger_failure(error)
+            }
+        })
+}
+
+fn accepted_from_record(record: &OperationRecord) -> Result<Option<OperationAccepted>, ApiError> {
+    if !matches!(
+        &record.status,
+        OperationStatus::Accepted | OperationStatus::Running | OperationStatus::Converged
+    ) {
+        return Ok(None);
+    }
+    let operation_id = record.runtime_operation_id.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "missing_runtime_receipt",
+            "accepted operation is missing its runtime receipt",
+            false,
+        )
+    })?;
+    let accepted_at_unix_ms = record.runtime_accepted_at_unix_ms.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "missing_runtime_timestamp",
+            "accepted operation is missing its runtime timestamp",
+            false,
+        )
+    })?;
+    Ok(Some(OperationAccepted {
+        api_version: API_VERSION,
+        operation_id,
+        accepted_at_unix_ms,
+        message: record
+            .runtime_message
+            .clone()
+            .unwrap_or_else(|| "Runtime accepted the operation".to_owned()),
+    }))
+}
+
+async fn record_runtime_acceptance(
+    state: &AppState,
+    operation_id: Uuid,
+    accepted: &OperationAccepted,
+) -> Result<(), ApiError> {
+    if accepted.api_version != API_VERSION
+        || accepted.operation_id.is_nil()
+        || accepted.accepted_at_unix_ms == 0
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "invalid_runtime_receipt",
+            "runtime returned an invalid operation receipt",
+            true,
+        ));
+    }
+    let ledger = state.ledger.clone();
+    let runtime_id = accepted.operation_id;
+    let accepted_at = accepted.accepted_at_unix_ms;
+    let message = "Runtime accepted the operation".to_owned();
+    tokio::task::spawn_blocking(move || {
+        ledger.accept_runtime_operation(operation_id, runtime_id, accepted_at, &message)
+    })
+    .await
+    .map_err(ledger_failure)?
+    .map(|_| ())
+    .map_err(ledger_failure)
+}
+
+async fn record_dispatch_unknown(
+    state: &AppState,
+    operation_id: Uuid,
+    summary: &'static str,
+) -> Result<(), ApiError> {
+    let ledger = state.ledger.clone();
+    tokio::task::spawn_blocking(move || {
+        ledger.record_dispatch_unknown(operation_id, "runtime_outcome_unknown", summary)
+    })
+    .await
+    .map_err(ledger_failure)?
+    .map(|_| ())
+    .map_err(ledger_failure)
+}
+
+async fn record_runtime_rejection(
+    state: &AppState,
+    operation_id: Uuid,
+    status: u16,
+    summary: &'static str,
+) -> Result<(), ApiError> {
+    let ledger = state.ledger.clone();
+    let reason_code = format!("runtime_http_{status}");
+    tokio::task::spawn_blocking(move || {
+        ledger.record_runtime_rejection(operation_id, &reason_code, summary)
+    })
+    .await
+    .map_err(ledger_failure)?
+    .map(|_| ())
+    .map_err(ledger_failure)
+}
+
+fn is_definitive_runtime_rejection(error: &anyhow::Error) -> Option<u16> {
+    error
+        .downcast_ref::<RuntimeHttpError>()
+        .filter(|runtime| (400..500).contains(&runtime.status))
+        .map(|runtime| runtime.status)
 }
 
 fn validate_snapshot(
@@ -404,6 +552,48 @@ async fn restart_actor(
     Ok(Json(accepted))
 }
 
+
+#[derive(Deserialize)]
+struct AuditEventsQuery {
+    before_sequence: Option<i64>,
+    limit: Option<u16>,
+}
+
+async fn get_operation(
+    State(state): State<AppState>,
+    Path(operation_id): Path<Uuid>,
+) -> Result<Json<OperationRecord>, ApiError> {
+    let ledger = state.ledger.clone();
+    let result = tokio::task::spawn_blocking(move || ledger.get_operation(operation_id))
+        .await
+        .map_err(ledger_failure)?
+        .map_err(ledger_failure)?;
+    result.map(Json).ok_or_else(|| {
+        ApiError::new(StatusCode::NOT_FOUND, "unknown_operation", "unknown operation ID", false)
+    })
+}
+
+async fn list_audit_events(
+    State(state): State<AppState>,
+    Query(query): Query<AuditEventsQuery>,
+) -> Result<Json<AuditPage>, ApiError> {
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return Err(bad_request("audit page limit must be between 1 and 500"));
+    }
+    if query.before_sequence.is_some_and(|sequence| sequence <= 0) {
+        return Err(bad_request("before_sequence must be a positive sequence"));
+    }
+    let ledger = state.ledger.clone();
+    let page = tokio::task::spawn_blocking(move || {
+        ledger.list_audit(query.before_sequence, limit)
+    })
+    .await
+    .map_err(ledger_failure)?
+    .map_err(ledger_failure)?;
+    Ok(Json(page))
+}
+
 pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
     let api = Router::new()
         .route("/processes", get(list_processes))
@@ -418,6 +608,8 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
             "/processes/{process_id}/actors/{actor_id}/restart",
             post(restart_actor),
         )
+        .route("/operations/{operation_id}", get(get_operation))
+        .route("/audit/events", get(list_audit_events))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::map_response(harden_api_response))
         .layer(middleware::from_fn_with_state(token, require_bearer));
