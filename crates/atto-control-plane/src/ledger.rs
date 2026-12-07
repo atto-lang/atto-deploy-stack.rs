@@ -13,7 +13,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 use anyhow::{Context, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -140,8 +140,13 @@ impl OperationLedger {
         #[cfg(unix)]
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         let file = options.open(path).context("create or open operation ledger file")?;
-        if !file.metadata().context("inspect operation ledger file")?.is_file() {
+        let metadata = file.metadata().context("inspect operation ledger file")?;
+        if !metadata.is_file() {
             bail!("operation ledger path must refer to a regular file");
+        }
+        #[cfg(unix)]
+        if metadata.nlink() != 1 {
+            bail!("operation ledger file must not have multiple hard links");
         }
         #[cfg(unix)]
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
@@ -1163,6 +1168,18 @@ mod tests {
         let _ledger = OperationLedger::open(&real_path).unwrap();
         std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
         assert!(OperationLedger::open(&link_path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_database_path_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let real_path = directory.path().join("real.sqlite");
+        let linked_path = directory.path().join("linked.sqlite");
+        std::fs::write(&real_path, b"not a database").unwrap();
+        std::fs::hard_link(&real_path, &linked_path).unwrap();
+        assert!(OperationLedger::open(&linked_path).is_err());
+        assert_eq!(std::fs::read(&real_path).unwrap(), b"not a database");
     }
 
 }
