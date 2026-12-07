@@ -1,4 +1,7 @@
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, path::{Path, PathBuf}, time::Duration};
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 use anyhow::{Context, bail};
 use url::Url;
@@ -12,6 +15,55 @@ pub struct Config {
     pub runtime_registry: RuntimeRegistry,
     pub request_timeout: Duration,
     pub operation_ledger: OperationLedger,
+}
+
+fn ensure_private_ledger_directory(ledger_path: &Path) -> anyhow::Result<()> {
+    let parent = ledger_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    // Reject a symlinked final directory before creation/opening. The database
+    // itself is also opened with O_NOFOLLOW by the ledger module.
+    if std::fs::symlink_metadata(parent)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        bail!("operation ledger directory must not be a symbolic link");
+    }
+
+    #[cfg(unix)]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(parent)
+            .context("create private operation ledger directory")?;
+
+        let metadata = std::fs::symlink_metadata(parent)
+            .context("inspect operation ledger directory")?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("operation ledger parent must be a real directory");
+        }
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!(
+                "operation ledger directory permissions must be owner-only (0700); current mode is {mode:04o}"
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(parent)
+            .context("create operation ledger directory")?;
+        let metadata = std::fs::symlink_metadata(parent)
+            .context("inspect operation ledger directory")?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            bail!("operation ledger parent must be a real directory");
+        }
+    }
+
+    Ok(())
 }
 
 impl Config {
@@ -75,9 +127,7 @@ impl Config {
 
         let ledger_path = PathBuf::from(std::env::var("ATTO_CONTROL_LEDGER_PATH")
             .unwrap_or_else(|_| "./var/atto-control.sqlite3".to_owned()));
-        if let Some(parent) = ledger_path.parent().filter(|path| !path.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).context("create operation ledger directory")?;
-        }
+        ensure_private_ledger_directory(&ledger_path)?;
         let operation_ledger = OperationLedger::open(&ledger_path)
             .context("initialize durable operation ledger")?;
 
@@ -131,5 +181,56 @@ mod tests {
     fn rejects_credentials_in_endpoint_url() {
         let url = Url::parse("https://operator:secret@runtime.example/").unwrap();
         assert!(validate_runtime_url(&url).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod ledger_directory_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_ledger_directory_is_created_owner_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("private").join("ledger.sqlite3");
+        ensure_private_ledger_directory(&path).unwrap();
+        let mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissive_existing_ledger_directory_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("permissive");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(
+            &parent,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let path = parent.join("ledger.sqlite3");
+        assert!(ensure_private_ledger_directory(&path).is_err());
+        // Fail closed; do not silently chmod an operator-owned directory.
+        assert_eq!(
+            std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ledger_directory_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        let link = temp.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(ensure_private_ledger_directory(&link.join("ledger.sqlite3")).is_err());
     }
 }
