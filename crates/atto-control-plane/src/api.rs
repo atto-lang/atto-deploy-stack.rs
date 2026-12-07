@@ -30,6 +30,7 @@ struct ErrorBody {
     error: RuntimeError,
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     code: String,
@@ -689,6 +690,53 @@ async fn restart_actor(
             Err(runtime_failure(error))
         }
     }
+}
+
+
+#[derive(Deserialize)]
+struct AuditEventsQuery {
+    before_sequence: Option<i64>,
+    limit: Option<u16>,
+}
+
+async fn get_operation(
+    State(state): State<AppState>,
+    Path(operation_id): Path<Uuid>,
+) -> Result<Json<OperationRecord>, ApiError> {
+    let ledger = state.ledger.clone();
+    let result = tokio::task::spawn_blocking(move || ledger.get_operation(operation_id))
+        .await
+        .map_err(ledger_failure)?
+        .map_err(ledger_failure)?;
+    result.map(Json).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "unknown_operation",
+            "unknown operation ID",
+            false,
+        )
+    })
+}
+
+async fn list_audit_events(
+    State(state): State<AppState>,
+    Query(query): Query<AuditEventsQuery>,
+) -> Result<Json<AuditPage>, ApiError> {
+    let limit = query.limit.unwrap_or(100);
+    if !(1..=500).contains(&limit) {
+        return Err(bad_request("audit page limit must be between 1 and 500"));
+    }
+    if query.before_sequence.is_some_and(|sequence| sequence <= 0) {
+        return Err(bad_request("before_sequence must be a positive sequence"));
+    }
+    let ledger = state.ledger.clone();
+    let page = tokio::task::spawn_blocking(move || {
+        ledger.list_audit(query.before_sequence, limit)
+    })
+    .await
+    .map_err(ledger_failure)?
+    .map_err(ledger_failure)?;
+    Ok(Json(page))
 }
 
 pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
