@@ -48,3 +48,10 @@ The control plane returns an operation acknowledgement. It does not report conve
 5. Partition migration, draining, and rolling deployments.
 6. Autoscaling after stable latency, mailbox, CPU, and memory signals exist.
 7. Per-principal RBAC, short-lived credentials, and audit retention for multi-operator deployments.
+
+
+## Console asset security
+
+The operator console is served from the control plane's same origin. HTML, CSS, and JavaScript are separate static assets; inline script and style blocks/attributes are not permitted. The HTML response enforces a restrictive Content Security Policy with `script-src 'self'`, `style-src 'self'`, and `connect-src 'self'`. Static assets are served with explicit content types, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: no-store`.
+
+The console stores its operator bearer credential only in the current tab's session storage. It never places the credential in a URL or sends it to a different origin.
