@@ -1,0 +1,43 @@
+name: Control plane v2 ledger qualification
+
+on:
+  push:
+    branches:
+      - integration/v2-operation-ledger-audit
+  pull_request:
+    branches:
+      - integration/v2-operation-ledger-audit
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: control-plane-v2-ledger-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Record toolchain
+        run: rustc --version && cargo --version
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+      - name: Compile all targets
+        run: cargo check --workspace --all-targets
+      - name: Run all workspace tests
+        run: cargo test --workspace --all-targets
+      - name: Strict Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  finite-state-model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run exhaustive v2 operation-ledger model
+        run: python3 formal/verify_operation_ledger_v2.py
