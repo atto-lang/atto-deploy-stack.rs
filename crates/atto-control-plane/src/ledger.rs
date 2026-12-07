@@ -138,8 +138,11 @@ impl OperationLedger {
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
         #[cfg(unix)]
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         let file = options.open(path).context("create or open operation ledger file")?;
+        if !file.metadata().context("inspect operation ledger file")?.is_file() {
+            bail!("operation ledger path must refer to a regular file");
+        }
         #[cfg(unix)]
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .context("restrict operation ledger file permissions")?;
