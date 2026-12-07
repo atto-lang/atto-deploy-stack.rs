@@ -2,6 +2,8 @@
   const $ = id => document.getElementById(id);
   let snapshots = [];
   let actorPages = [];
+  let operations = [];
+  let auditEvents = [];
   const tokenKey = "atto-control-token";
   const token = () => sessionStorage.getItem(tokenKey);
   const bytes = n => {
@@ -69,6 +71,8 @@
       $("actorRows").innerHTML += actorErrors.map(entry => `<tr><td colspan="8" class="error">${esc(entry.processId)}: ${esc(entry.error)}</td></tr>`).join("");
     }
     $("moreActors").disabled = !actorPages.some(entry => entry.page?.next_cursor);
+    $("operationRows").innerHTML = operations.map(op => `<tr><td><code>${esc(op.operation_id)}</code></td><td><code>${esc(op.runtime_operation_id || "—")}</code></td><td>${esc(op.kind)}</td><td>${esc(op.target)}</td><td>${esc(op.status)}${op.failure_code ? " / " + esc(op.failure_code) : ""}</td><td>${new Date(op.updated_at_unix_ms).toLocaleString()}</td></tr>`).join("") || '<tr><td colspan="6" class="muted">No operations loaded.</td></tr>';
+    $("auditRows").innerHTML = auditEvents.map(event => `<tr><td>${new Date(event.occurred_at_unix_ms).toLocaleString()}</td><td>${esc(event.principal)}</td><td>${esc(event.action)}</td><td>${esc(event.target)}</td><td>${esc(event.decision)}${event.reason_code ? " / " + esc(event.reason_code) : ""}</td><td>${esc(event.safe_summary)}</td></tr>`).join("") || '<tr><td colspan="6" class="muted">No audit events loaded.</td></tr>';
   }
   async function loadActorPage(cursor = null, append = false) {
     const processId = $("actorProcessFilter").value;
@@ -100,6 +104,24 @@
       snapshots = await request("/processes");
       render();
       await loadActorPage();
+      try {
+        const page = await request("/audit/events?limit=50");
+        auditEvents = page.events || [];
+        const operationIds = [...new Set(auditEvents.map(event => event.operation_id).filter(Boolean))].slice(0, 25);
+        operations = (await Promise.all(operationIds.map(async operationId => {
+          try {
+            return await request("/operations/" + encodeURIComponent(operationId));
+          } catch {
+            return null;
+          }
+        }))).filter(Boolean);
+        render();
+      } catch (error) {
+        auditEvents = [];
+        operations = [];
+        $("error").textContent = "Runtime connected; durable audit ledger unavailable: " + error.message;
+        render();
+      }
       $("connection").textContent = "Connected";
       $("connection").className = "status";
     } catch (error) {
