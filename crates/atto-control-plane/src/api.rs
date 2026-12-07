@@ -94,8 +94,8 @@ async fn target(state: &AppState, process_id: Uuid) -> Result<RuntimeTarget, Api
 
 fn runtime_failure(error: anyhow::Error) -> ApiError {
     if let Some(runtime_error) = error.downcast_ref::<crate::runtime::RuntimeHttpError>() {
-        let status = if runtime_error.status == StatusCode::CONFLICT.as_u16() {
-            StatusCode::CONFLICT
+        let status = if (400..500).contains(&runtime_error.status) {
+            StatusCode::from_u16(runtime_error.status).unwrap_or(StatusCode::BAD_GATEWAY)
         } else {
             StatusCode::BAD_GATEWAY
         };
