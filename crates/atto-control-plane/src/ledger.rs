@@ -6,10 +6,14 @@
 //! intentionally not accepted by this module; persist only reviewed summaries.
 
 use std::{
+    fs::OpenOptions,
     path::Path,
     sync::{Mutex, MutexGuard},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::{Context, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -125,6 +129,22 @@ impl OperationLedger {
     /// Open or create a durable ledger at `path`. Parent directories must
     /// already exist so deployment setup remains explicit.
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        if std::fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            bail!("operation ledger path must not be a symbolic link");
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(path).context("create or open operation ledger file")?;
+        #[cfg(unix)]
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .context("restrict operation ledger file permissions")?;
+        drop(file);
+
         let connection = Connection::open(path).context("open operation ledger database")?;
         Self::initialize(connection)
     }
@@ -1118,4 +1138,28 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
     }
+    #[cfg(unix)]
+    #[test]
+    fn persistent_database_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("private-ledger.sqlite");
+        let ledger = OperationLedger::open(&path).unwrap();
+        drop(ledger);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_link_database_path_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let real_path = directory.path().join("real.sqlite");
+        let link_path = directory.path().join("linked.sqlite");
+        let _ledger = OperationLedger::open(&real_path).unwrap();
+        std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+        assert!(OperationLedger::open(&link_path).is_err());
+    }
+
 }
