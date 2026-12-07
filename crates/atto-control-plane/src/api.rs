@@ -961,4 +961,45 @@ mod tests {
         };
         assert!(validate_actor_page(&target, process_generation, page, 10).is_err());
     }
+
+    #[test]
+    fn command_fingerprint_binds_idempotency_to_process_incarnation() {
+        let key = Uuid::new_v4();
+        let command = |generation| ScaleGroupRequest {
+            api_version: API_VERSION,
+            desired_replicas: 3,
+            expected_generation: 7,
+            expected_process_generation: generation,
+            idempotency_key: key,
+        };
+        let old_boot = command(Uuid::new_v4());
+        let restarted_boot = command(Uuid::new_v4());
+        let old_fingerprint = command_fingerprint(&old_boot).unwrap();
+        let new_fingerprint = command_fingerprint(&restarted_boot).unwrap();
+        assert_ne!(old_fingerprint, new_fingerprint);
+    }
+
+    #[test]
+    fn stale_generation_conflict_is_definitive_but_transport_failure_is_not() {
+        let stale = anyhow::Error::new(RuntimeHttpError {
+            status: StatusCode::CONFLICT.as_u16(),
+            code: "stale_process_generation".into(),
+            message: "process restarted".into(),
+            retryable: false,
+        });
+        let unavailable = anyhow::Error::new(RuntimeHttpError {
+            status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            code: "runtime_unavailable".into(),
+            message: "runtime unavailable".into(),
+            retryable: true,
+        });
+        assert_eq!(is_definitive_runtime_rejection(&stale), Some(409));
+        assert_eq!(
+            is_definitive_runtime_rejection(&unavailable),
+            None
+        );
+        let transport = anyhow::anyhow!("connection reset before response");
+        assert_eq!(is_definitive_runtime_rejection(&transport), None);
+    }
+
 }
