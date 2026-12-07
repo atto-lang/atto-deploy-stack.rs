@@ -153,7 +153,9 @@ pub struct ScaleGroupRequest {
     pub expected_generation: u64,
     /// Must match the current runtime process boot generation.
     pub expected_process_generation: ProcessGeneration,
-    /// Runtime deduplicates retries with the same key.
+    /// Runtime durably records the operation receipt before side effects.
+    /// Same-key/same-command retries return that original receipt; same-key
+    /// requests with a different command are rejected without side effects.
     pub idempotency_key: Uuid,
 }
 
@@ -169,6 +171,9 @@ pub struct DeployRequest {
     pub memory_limit_bytes_per_actor: Option<u64>,
     /// Must match the current runtime process boot generation.
     pub expected_process_generation: ProcessGeneration,
+    /// Runtime durably records the operation receipt before side effects.
+    /// Same-key/same-command retries return that original receipt; same-key
+    /// requests with a different command are rejected without side effects.
     pub idempotency_key: Uuid,
 }
 
@@ -179,10 +184,16 @@ pub struct RestartActorRequest {
     pub reason: String,
     /// Must match the current runtime process boot generation.
     pub expected_process_generation: ProcessGeneration,
+    /// Runtime durably records the operation receipt before side effects.
+    /// Same-key/same-command retries return that original receipt; same-key
+    /// requests with a different command are rejected without side effects.
     pub idempotency_key: Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Durable runtime-side operation receipt. The runtime must persist this
+/// receipt before acknowledging admission and return the same identity and
+/// acceptance time for every retry of the original idempotency key.
 pub struct OperationAccepted {
     pub api_version: u16,
     pub operation_id: Uuid,
