@@ -55,3 +55,10 @@ The control plane returns an operation acknowledgement. It does not report conve
 The operator console is served from the control plane's same origin. HTML, CSS, and JavaScript are separate static assets; inline script and style blocks/attributes are not permitted. The HTML response enforces a restrictive Content Security Policy with `script-src 'self'`, `style-src 'self'`, and `connect-src 'self'`. Static assets are served with explicit content types, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: no-store`.
 
 The console stores its operator bearer credential only in the current tab's session storage. It never places the credential in a URL or sends it to a different origin.
+
+
+## Process incarnation safety
+
+The runtime generates a fresh random `process_generation` UUID at every process start. It is distinct from the stable process ID and is returned in every process snapshot and actor page. Atto Console includes the currently observed value in actor-list queries and all deployment, scale, and restart commands.
+
+The control protocol is versioned as v2 because the process-generation precondition is mandatory. A runtime must reject stale-generation mutations before doing any work, using HTTP 409 and `stale_process_generation`. The control plane preserves that status and error code instead of translating it into a generic gateway failure. This prevents a command prepared against an old process lifetime from being reinterpreted against a restarted process whose actor/group generation counters may have restarted.

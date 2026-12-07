@@ -20,12 +20,13 @@ The same control API is intended for the console, CLI, and SDKs. The web console
 - Require an operator bearer token; never generate or ship a default credential.
 - Remote binding must be explicitly enabled.
 - Bound request bodies and timeouts; do not expose arbitrary runtime commands.
-- Include process identity and actor generation in inspection and mutation requests.
+- Include process identity, a fresh per-start process-incarnation UUID, and actor generation in inspection and mutation requests.
+- Use protocol/API v2; stale process-incarnation commands must be rejected with HTTP 409 before side effects.
 - Scaling uses desired replicas for a supervisor-managed group and requires the runtime to validate group semantics.
 - A successful control-plane response means the runtime acknowledged the command, not that the requested state has already converged.
 
 ## Status
 
-This repository is being bootstrapped. The first milestone is the typed process-management contract and a usable local operator console. Distributed placement, rollout orchestration, durable desired state, and autoscaling follow only after runtime capabilities are specified and tested.
+This repository is being bootstrapped. The first milestone now includes the typed process-management contract, a local operator console, and the first transport/API hardening passes. Distributed placement, rollout orchestration, durable desired state, and autoscaling follow only after runtime capabilities are specified and tested.
 
 See [docs/architecture.md](docs/architecture.md) and [docs/runtime-protocol.md](docs/runtime-protocol.md).
