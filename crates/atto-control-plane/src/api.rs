@@ -470,6 +470,7 @@ async fn process_actors(
     Ok(Json(page))
 }
 
+
 async fn scale_group(
     State(state): State<AppState>,
     Path((process_id, group)): Path<(Uuid, String)>,
@@ -482,13 +483,56 @@ async fn scale_group(
     validate_process_generation(request.expected_process_generation)
         .map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
-    let accepted = state
-        .runtime
-        .scale_group(&process, &group, &request)
-        .await
-        .map_err(runtime_failure)?;
-    Ok(Json(accepted))
+    let (operation, duplicate) = record_intent(&state, OperationIntent {
+        idempotency_key: request.idempotency_key,
+        kind: "scale_group".into(),
+        target: format!(
+            "process:{process_id}/process-generation:{}/group:{group}",
+            request.expected_process_generation
+        ),
+        principal: "shared-token:local-operator".into(),
+        request_fingerprint: command_fingerprint(&request)?,
+        safe_summary: format!("Set group {group} desired replicas to {}", request.desired_replicas),
+        correlation_id: None,
+    }).await?;
+    if duplicate {
+        if let Some(accepted) = accepted_from_record(&operation)? {
+            return Ok(Json(accepted));
+        }
+        if operation.status == OperationStatus::Failed {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "operation_already_failed",
+                "operation already failed; use a new idempotency key for a new attempt",
+                false,
+            ));
+        }
+    }
+    match state.runtime.scale_group(&process, &group, &request).await {
+        Ok(accepted) => {
+            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+            Ok(Json(accepted))
+        }
+        Err(error) => {
+            if let Some(status) = is_definitive_runtime_rejection(&error) {
+                record_runtime_rejection(
+                    &state,
+                    operation.operation_id,
+                    status,
+                    "Runtime definitively rejected the scale request",
+                ).await?;
+            } else {
+                record_dispatch_unknown(
+                    &state,
+                    operation.operation_id,
+                    "Runtime outcome is unknown; retry with the same idempotency key",
+                ).await?;
+            }
+            Err(runtime_failure(error))
+        }
+    }
 }
+
 
 async fn deploy(
     State(state): State<AppState>,
@@ -517,13 +561,61 @@ async fn deploy(
         ));
     }
     let process = target(&state, process_id).await?;
-    let accepted = state
-        .runtime
-        .deploy(&process, &request)
-        .await
-        .map_err(runtime_failure)?;
-    Ok(Json(accepted))
+    let (operation, duplicate) = record_intent(&state, OperationIntent {
+        idempotency_key: request.idempotency_key,
+        kind: "deploy".into(),
+        target: format!(
+            "process:{process_id}/process-generation:{}/application:{}/group:{}",
+            request.expected_process_generation,
+            request.application,
+            request.group
+        ),
+        principal: "shared-token:local-operator".into(),
+        request_fingerprint: command_fingerprint(&request)?,
+        safe_summary: format!(
+            "Deploy {} version {} with {} replicas",
+            request.application, request.version, request.replicas
+        ),
+        correlation_id: None,
+    }).await?;
+    if duplicate {
+        if let Some(accepted) = accepted_from_record(&operation)? {
+            return Ok(Json(accepted));
+        }
+        if operation.status == OperationStatus::Failed {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "operation_already_failed",
+                "operation already failed; use a new idempotency key for a new attempt",
+                false,
+            ));
+        }
+    }
+    match state.runtime.deploy(&process, &request).await {
+        Ok(accepted) => {
+            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+            Ok(Json(accepted))
+        }
+        Err(error) => {
+            if let Some(status) = is_definitive_runtime_rejection(&error) {
+                record_runtime_rejection(
+                    &state,
+                    operation.operation_id,
+                    status,
+                    "Runtime definitively rejected the deployment request",
+                ).await?;
+            } else {
+                record_dispatch_unknown(
+                    &state,
+                    operation.operation_id,
+                    "Runtime outcome is unknown; retry with the same idempotency key",
+                ).await?;
+            }
+            Err(runtime_failure(error))
+        }
+    }
 }
+
 
 async fn restart_actor(
     State(state): State<AppState>,
@@ -544,54 +636,59 @@ async fn restart_actor(
     }
     let process = target(&state, process_id).await?;
     let actor: ActorRef = request.actor.clone();
-    let accepted = state
-        .runtime
-        .restart_actor(&process, &actor, &request)
-        .await
-        .map_err(runtime_failure)?;
-    Ok(Json(accepted))
-}
-
-
-#[derive(Deserialize)]
-struct AuditEventsQuery {
-    before_sequence: Option<i64>,
-    limit: Option<u16>,
-}
-
-async fn get_operation(
-    State(state): State<AppState>,
-    Path(operation_id): Path<Uuid>,
-) -> Result<Json<OperationRecord>, ApiError> {
-    let ledger = state.ledger.clone();
-    let result = tokio::task::spawn_blocking(move || ledger.get_operation(operation_id))
-        .await
-        .map_err(ledger_failure)?
-        .map_err(ledger_failure)?;
-    result.map(Json).ok_or_else(|| {
-        ApiError::new(StatusCode::NOT_FOUND, "unknown_operation", "unknown operation ID", false)
-    })
-}
-
-async fn list_audit_events(
-    State(state): State<AppState>,
-    Query(query): Query<AuditEventsQuery>,
-) -> Result<Json<AuditPage>, ApiError> {
-    let limit = query.limit.unwrap_or(100);
-    if !(1..=500).contains(&limit) {
-        return Err(bad_request("audit page limit must be between 1 and 500"));
+    let (operation, duplicate) = record_intent(&state, OperationIntent {
+        idempotency_key: request.idempotency_key,
+        kind: "restart_actor".into(),
+        target: format!(
+            "process:{process_id}/process-generation:{}/actor:{}/generation:{}",
+            request.expected_process_generation,
+            actor.id,
+            actor.generation
+        ),
+        principal: "shared-token:local-operator".into(),
+        request_fingerprint: command_fingerprint(&request)?,
+        safe_summary: format!(
+            "Request restart for actor {} generation {}",
+            actor.id, actor.generation
+        ),
+        correlation_id: None,
+    }).await?;
+    if duplicate {
+        if let Some(accepted) = accepted_from_record(&operation)? {
+            return Ok(Json(accepted));
+        }
+        if operation.status == OperationStatus::Failed {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "operation_already_failed",
+                "operation already failed; use a new idempotency key for a new attempt",
+                false,
+            ));
+        }
     }
-    if query.before_sequence.is_some_and(|sequence| sequence <= 0) {
-        return Err(bad_request("before_sequence must be a positive sequence"));
+    match state.runtime.restart_actor(&process, &actor, &request).await {
+        Ok(accepted) => {
+            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+            Ok(Json(accepted))
+        }
+        Err(error) => {
+            if let Some(status) = is_definitive_runtime_rejection(&error) {
+                record_runtime_rejection(
+                    &state,
+                    operation.operation_id,
+                    status,
+                    "Runtime definitively rejected the actor restart request",
+                ).await?;
+            } else {
+                record_dispatch_unknown(
+                    &state,
+                    operation.operation_id,
+                    "Runtime outcome is unknown; retry with the same idempotency key",
+                ).await?;
+            }
+            Err(runtime_failure(error))
+        }
     }
-    let ledger = state.ledger.clone();
-    let page = tokio::task::spawn_blocking(move || {
-        ledger.list_audit(query.before_sequence, limit)
-    })
-    .await
-    .map_err(ledger_failure)?
-    .map_err(ledger_failure)?;
-    Ok(Json(page))
 }
 
 pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
