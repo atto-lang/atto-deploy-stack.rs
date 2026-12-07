@@ -1,15 +1,18 @@
+use std::collections::HashSet;
+
+use atto_control_protocol::{
+    API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
+    RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_api_version,
+    validate_idempotency_key, validate_memory_limit, validate_replica_count,
+    validate_resource_name,
+};
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
-};
-use atto_control_protocol::{
-    API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessId, ProcessSnapshot,
-    RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_api_version,
-    validate_replica_count, validate_resource_name,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -44,22 +47,64 @@ fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, message.into(), false)
 }
 
+async fn harden_api_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-content-type-options"),
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
 async fn target(state: &AppState, process_id: Uuid) -> Result<RuntimeTarget, ApiError> {
-    state.registry.get(process_id).await.ok_or_else(|| {
-        ApiError(StatusCode::NOT_FOUND, "unknown process ID".into(), false)
-    })
+    state
+        .registry
+        .get(process_id)
+        .await
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "unknown process ID".into(), false))
 }
 
 fn runtime_failure(error: anyhow::Error) -> ApiError {
     ApiError(StatusCode::BAD_GATEWAY, format!("{error:#}"), true)
 }
 
-fn validate_snapshot(target: &RuntimeTarget, snapshot: ProcessSnapshot) -> Result<ProcessSnapshot, String> {
+fn validate_snapshot(
+    target: &RuntimeTarget,
+    snapshot: ProcessSnapshot,
+) -> Result<ProcessSnapshot, String> {
     if snapshot.api_version != API_VERSION {
         return Err("runtime returned an unsupported snapshot API version".into());
     }
     if snapshot.process_id != target.process_id {
         return Err("runtime process identity does not match its registered endpoint".into());
+    }
+    if snapshot.memory.freed_total_bytes > snapshot.memory.allocated_total_bytes {
+        return Err("runtime process freed-byte counter exceeds cumulative allocations".into());
+    }
+    if snapshot
+        .running_actor_count
+        .saturating_add(snapshot.suspended_actor_count)
+        > snapshot.actor_count
+    {
+        return Err("runtime process state counts exceed total actor count".into());
+    }
+    if snapshot
+        .cpu
+        .utilization_percent
+        .is_some_and(|value| !value.is_finite() || value < 0.0)
+    {
+        return Err("runtime process CPU utilization is not a finite non-negative value".into());
+    }
+    let mut group_names = HashSet::new();
+    for group in &snapshot.groups {
+        validate_resource_name(&group.name)
+            .map_err(|_| "runtime returned an invalid actor-group name".to_owned())?;
+        if !group_names.insert(group.name.as_str()) {
+            return Err("runtime returned duplicate actor-group names".into());
+        }
     }
     Ok(snapshot)
 }
@@ -71,29 +116,54 @@ struct ProcessListEntry {
     error: Option<String>,
 }
 
-async fn list_processes(State(state): State<AppState>) -> Json<Vec<ProcessListEntry>> {
-    let mut result = Vec::new();
-    for process in state.registry.list().await {
-        match state.runtime.snapshot(&process).await {
-            Ok(snapshot) => match validate_snapshot(&process, snapshot) {
-                Ok(snapshot) => result.push(ProcessListEntry {
-                    process_id: process.process_id.clone(),
-                    snapshot: Some(snapshot),
-                    error: None,
-                }),
-                Err(error) => result.push(ProcessListEntry {
-                    process_id: process.process_id.clone(),
-                    snapshot: None,
-                    error: Some(error),
-                }),
+async fn inspect_process(state: AppState, process: RuntimeTarget) -> ProcessListEntry {
+    match state.runtime.snapshot(&process).await {
+        Ok(snapshot) => match validate_snapshot(&process, snapshot) {
+            Ok(snapshot) => ProcessListEntry {
+                process_id: process.process_id.clone(),
+                snapshot: Some(snapshot),
+                error: None,
             },
-            Err(error) => result.push(ProcessListEntry {
+            Err(error) => ProcessListEntry {
                 process_id: process.process_id.clone(),
                 snapshot: None,
-                error: Some(format!("{error:#}")),
-            }),
+                error: Some(error),
+            },
+        },
+        Err(error) => ProcessListEntry {
+            process_id: process.process_id.clone(),
+            snapshot: None,
+            error: Some(format!("{error:#}")),
+        },
+    }
+}
+
+async fn list_processes(State(state): State<AppState>) -> Json<Vec<ProcessListEntry>> {
+    // Bounded fan-out avoids serial timeout multiplication while limiting
+    // concurrent probes against a large runtime fleet.
+    const MAX_IN_FLIGHT: usize = 16;
+    let mut pending = state.registry.list().await.into_iter();
+    let mut tasks = tokio::task::JoinSet::new();
+
+    for _ in 0..MAX_IN_FLIGHT {
+        if let Some(process) = pending.next() {
+            let state = state.clone();
+            tasks.spawn(async move { inspect_process(state, process).await });
         }
     }
+
+    let mut result = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(entry) => result.push(entry),
+            Err(error) => tracing::error!(%error, "process snapshot task failed"),
+        }
+        if let Some(process) = pending.next() {
+            let state = state.clone();
+            tasks.spawn(async move { inspect_process(state, process).await });
+        }
+    }
+    result.sort_by_key(|entry| entry.process_id.0);
     Json(result)
 }
 
@@ -102,7 +172,11 @@ async fn process_snapshot(
     Path(process_id): Path<Uuid>,
 ) -> Result<Json<ProcessSnapshot>, ApiError> {
     let process = target(&state, process_id).await?;
-    let snapshot = state.runtime.snapshot(&process).await.map_err(runtime_failure)?;
+    let snapshot = state
+        .runtime
+        .snapshot(&process)
+        .await
+        .map_err(runtime_failure)?;
     let snapshot = validate_snapshot(&process, snapshot)
         .map_err(|message| ApiError(StatusCode::BAD_GATEWAY, message, false))?;
     Ok(Json(snapshot))
@@ -115,6 +189,49 @@ struct ActorListQuery {
     sort: Option<String>,
 }
 
+fn validate_actor_page(
+    target: &RuntimeTarget,
+    page: ActorPage,
+    limit: u16,
+) -> Result<ActorPage, String> {
+    if page.api_version != API_VERSION {
+        return Err("runtime returned an unsupported actor-page API version".into());
+    }
+    if page.process_id != target.process_id {
+        return Err(
+            "runtime actor page process identity does not match its registered endpoint".into(),
+        );
+    }
+    if page.actors.len() > usize::from(limit) {
+        return Err("runtime returned more actors than the requested page limit".into());
+    }
+    if page
+        .next_cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.is_empty() || cursor.len() > 1024)
+    {
+        return Err("runtime returned an invalid next-page cursor".into());
+    }
+    let mut actor_refs = HashSet::new();
+    for actor in &page.actors {
+        if actor.actor.id.is_nil() || actor.actor.generation == 0 {
+            return Err("runtime returned an actor without a valid generation identity".into());
+        }
+        if !actor_refs.insert((actor.actor.id, actor.actor.generation)) {
+            return Err("runtime returned a duplicate actor generation in one page".into());
+        }
+        validate_resource_name(&actor.group)
+            .map_err(|_| "runtime returned an invalid actor-group name".to_owned())?;
+        if actor.memory.freed_total_bytes > actor.memory.allocated_total_bytes {
+            return Err("actor freed-byte counter exceeds cumulative allocations".into());
+        }
+        if actor.mailbox.messages_processed_total > actor.mailbox.messages_received_total {
+            return Err("actor mailbox processed count exceeds received count".into());
+        }
+    }
+    Ok(page)
+}
+
 async fn process_actors(
     State(state): State<AppState>,
     Path(process_id): Path<Uuid>,
@@ -124,22 +241,30 @@ async fn process_actors(
     if !(1..=500).contains(&limit) {
         return Err(bad_request("actor page limit must be between 1 and 500"));
     }
-    if query.cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024) {
+    if query
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.len() > 1024)
+    {
         return Err(bad_request("actor cursor exceeds 1024 bytes"));
     }
     let sort = query.sort.as_deref().unwrap_or("retained_bytes");
-    if !matches!(sort, "retained_bytes" | "cpu_time_ns" | "mailbox_bytes" | "recent") {
-        return Err(bad_request("sort must be retained_bytes, cpu_time_ns, mailbox_bytes, or recent"));
+    if !matches!(
+        sort,
+        "retained_bytes" | "cpu_time_ns" | "mailbox_bytes" | "recent"
+    ) {
+        return Err(bad_request(
+            "sort must be retained_bytes, cpu_time_ns, mailbox_bytes, or recent",
+        ));
     }
     let process = target(&state, process_id).await?;
-    let page = state.runtime.actors(&process, query.cursor.as_deref(), limit, sort)
-        .await.map_err(runtime_failure)?;
-    if page.api_version != API_VERSION
-        || page.actors.len() > usize::from(limit)
-        || page.next_cursor.as_ref().is_some_and(|cursor| cursor.len() > 1024)
-    {
-        return Err(ApiError(StatusCode::BAD_GATEWAY, "runtime returned an invalid actor page".into(), false));
-    }
+    let page = state
+        .runtime
+        .actors(&process, query.cursor.as_deref(), limit, sort)
+        .await
+        .map_err(runtime_failure)?;
+    let page = validate_actor_page(&process, page, limit)
+        .map_err(|message| ApiError(StatusCode::BAD_GATEWAY, message, false))?;
     Ok(Json(page))
 }
 
@@ -151,9 +276,13 @@ async fn scale_group(
     validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
     validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
+    validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
-    let accepted = state.runtime.scale_group(&process, &group, &request)
-        .await.map_err(runtime_failure)?;
+    let accepted = state
+        .runtime
+        .scale_group(&process, &group, &request)
+        .await
+        .map_err(runtime_failure)?;
     Ok(Json(accepted))
 }
 
@@ -168,8 +297,25 @@ async fn deploy(
     validate_resource_name(&request.group).map_err(|e| bad_request(e.to_string()))?;
     validate_resource_name(&request.version).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.replicas).map_err(|e| bad_request(e.to_string()))?;
+    validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
+    validate_memory_limit(request.memory_limit_bytes_per_actor)
+        .map_err(|e| bad_request(e.to_string()))?;
+    if matches!(
+        &request.state_model,
+        atto_control_protocol::GroupStateModel::Singleton
+            | atto_control_protocol::GroupStateModel::StatefulUnmanaged
+    ) && request.replicas != 1
+    {
+        return Err(bad_request(
+            "singleton and stateful-unmanaged groups must be deployed with exactly one replica",
+        ));
+    }
     let process = target(&state, process_id).await?;
-    let accepted = state.runtime.deploy(&process, &request).await.map_err(runtime_failure)?;
+    let accepted = state
+        .runtime
+        .deploy(&process, &request)
+        .await
+        .map_err(runtime_failure)?;
     Ok(Json(accepted))
 }
 
@@ -179,16 +325,22 @@ async fn restart_actor(
     Json(request): Json<RestartActorRequest>,
 ) -> Result<Json<OperationAccepted>, ApiError> {
     validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
-    if request.actor.id != actor_id || request.actor.generation == 0 {
-        return Err(bad_request("actor reference does not match path or has generation zero"));
+    validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
+    if request.actor.id.is_nil() || request.actor.id != actor_id || request.actor.generation == 0 {
+        return Err(bad_request(
+            "actor reference does not match path or has generation zero",
+        ));
     }
     if request.reason.trim().is_empty() || request.reason.len() > 512 {
         return Err(bad_request("reason must contain 1 to 512 bytes"));
     }
     let process = target(&state, process_id).await?;
     let actor: ActorRef = request.actor.clone();
-    let accepted = state.runtime.restart_actor(&process, &actor, &request)
-        .await.map_err(runtime_failure)?;
+    let accepted = state
+        .runtime
+        .restart_actor(&process, &actor, &request)
+        .await
+        .map_err(runtime_failure)?;
     Ok(Json(accepted))
 }
 
@@ -197,9 +349,17 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
         .route("/processes", get(list_processes))
         .route("/processes/{process_id}/snapshot", get(process_snapshot))
         .route("/processes/{process_id}/actors", get(process_actors))
-        .route("/processes/{process_id}/groups/{group}/scale", post(scale_group))
+        .route(
+            "/processes/{process_id}/groups/{group}/scale",
+            post(scale_group),
+        )
         .route("/processes/{process_id}/deployments", post(deploy))
-        .route("/processes/{process_id}/actors/{actor_id}/restart", post(restart_actor))
+        .route(
+            "/processes/{process_id}/actors/{actor_id}/restart",
+            post(restart_actor),
+        )
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::map_response(harden_api_response))
         .layer(middleware::from_fn_with_state(token, require_bearer));
 
     Router::new()
@@ -216,5 +376,116 @@ mod tests {
     #[test]
     fn protocol_version_mismatch_is_rejected_before_runtime_dispatch() {
         assert!(validate_api_version(API_VERSION + 1).is_err());
+    }
+
+    #[test]
+    fn actor_pages_must_belong_to_the_requested_process() {
+        let expected_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            expected_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        let page = ActorPage {
+            api_version: API_VERSION,
+            process_id: ProcessId(other_id),
+            sampled_at_unix_ms: 1,
+            actors: Vec::new(),
+            next_cursor: None,
+            total_estimate: Some(0),
+        };
+        assert!(validate_actor_page(&target, page, 10).is_err());
+    }
+
+    fn sample_actor(actor_id: Uuid, generation: u64) -> atto_control_protocol::ActorSnapshot {
+        atto_control_protocol::ActorSnapshot {
+            actor: ActorRef {
+                id: actor_id,
+                generation,
+            },
+            group: "workers".to_owned(),
+            actor_type: "Worker".to_owned(),
+            lifecycle: atto_control_protocol::ActorLifecycle::Running,
+            memory: atto_control_protocol::MemoryUsage {
+                retained_bytes: 64,
+                allocated_total_bytes: 128,
+                freed_total_bytes: 64,
+                mailbox_bytes: 0,
+                stack_bytes: 0,
+                native_bytes: 0,
+                shared_retained_bytes: 0,
+                unattributed_bytes: 0,
+            },
+            mailbox: atto_control_protocol::MailboxStats {
+                queued_messages: 0,
+                queued_bytes: 0,
+                messages_received_total: 10,
+                messages_processed_total: 10,
+                oldest_message_age_ms: None,
+            },
+            cpu_time_ns: 100,
+            last_state_change_unix_ms: 1,
+        }
+    }
+
+    #[test]
+    fn actor_pages_reject_duplicate_actor_generations() {
+        let process_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            process_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        let actor_id = Uuid::new_v4();
+        let page = ActorPage {
+            api_version: API_VERSION,
+            process_id: ProcessId(process_id),
+            sampled_at_unix_ms: 1,
+            actors: vec![sample_actor(actor_id, 1), sample_actor(actor_id, 1)],
+            next_cursor: None,
+            total_estimate: Some(1),
+        };
+        assert!(validate_actor_page(&target, page, 10).is_err());
+    }
+
+    #[test]
+    fn actor_pages_reject_impossible_memory_and_mailbox_counters() {
+        let process_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            process_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        let mut actor = sample_actor(Uuid::new_v4(), 1);
+        actor.memory.freed_total_bytes = actor.memory.allocated_total_bytes + 1;
+        let page = ActorPage {
+            api_version: API_VERSION,
+            process_id: ProcessId(process_id),
+            sampled_at_unix_ms: 1,
+            actors: vec![actor],
+            next_cursor: None,
+            total_estimate: Some(1),
+        };
+        assert!(validate_actor_page(&target, page, 10).is_err());
+    }
+
+    #[test]
+    fn actor_pages_reject_oversized_cursors() {
+        let process_id = Uuid::new_v4();
+        let target = RuntimeTarget::new(
+            process_id,
+            url::Url::parse("http://127.0.0.1:7444/").unwrap(),
+            "runtime-secret".to_owned(),
+        );
+        let page = ActorPage {
+            api_version: API_VERSION,
+            process_id: ProcessId(process_id),
+            sampled_at_unix_ms: 1,
+            actors: Vec::new(),
+            next_cursor: Some("x".repeat(1025)),
+            total_estimate: Some(0),
+        };
+        assert!(validate_actor_page(&target, page, 10).is_err());
     }
 }
