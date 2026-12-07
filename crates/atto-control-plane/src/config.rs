@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::{Path, PathBuf}, time::Duration};
+use std::{net::SocketAddr, path::{Component, Path, PathBuf}, time::Duration};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -17,19 +17,44 @@ pub struct Config {
     pub operation_ledger: OperationLedger,
 }
 
+fn reject_symlink_path_components(path: &Path) -> anyhow::Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolve operation ledger directory")?
+            .join(path)
+    };
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => continue,
+            Component::ParentDir => current.push(".."),
+            Component::Normal(part) => current.push(part),
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!("operation ledger path contains a symbolic-link component");
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect operation ledger path component"),
+        }
+    }
+    Ok(())
+}
+
 fn ensure_private_ledger_directory(ledger_path: &Path) -> anyhow::Result<()> {
     let parent = ledger_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    // Reject a symlinked final directory before creation/opening. The database
-    // itself is also opened with O_NOFOLLOW by the ledger module.
-    if std::fs::symlink_metadata(parent)
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        bail!("operation ledger directory must not be a symbolic link");
-    }
+    // Check every existing path component, not only the final parent.
+    // The database itself is also opened with O_NOFOLLOW by the ledger module.
+    reject_symlink_path_components(parent)?;
 
     #[cfg(unix)]
     {
@@ -232,5 +257,17 @@ mod ledger_directory_tests {
         std::fs::create_dir(&real).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(ensure_private_ledger_directory(&link.join("ledger.sqlite3")).is_err());
+    }    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestor_of_ledger_directory_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        let link = temp.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let nested = link.join("nested").join("ledger.sqlite3");
+        assert!(ensure_private_ledger_directory(&nested).is_err());
     }
+
+
 }
