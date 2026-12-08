@@ -18,6 +18,7 @@ MODELS = {
     'MembershipFence.smt2': ['unsat'] * 8 + ['sat'] * 3,
     'QuorumWidth.smt2': ['unsat'] * 7 + ['sat'] * 2,
     'BallotAllocation.smt2': ['unsat'] * 8 + ['sat'] * 3,
+    'PhaseOne.smt2': ['unsat','sat','unsat','unsat','sat','sat','unsat','sat'],
 }
 
 
