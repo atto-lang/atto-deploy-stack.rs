@@ -46,6 +46,7 @@ jobs:
       - run: python3 formal/verify_reservation_intent.py
       - run: node formal/verify_runtime_receipt_replay.mjs
       - run: node formal/verify_actor_query_admission.mjs
+      - run: node formal/verify_receipt_required_transitions.mjs
       - name: Install native Z3 solver
         run: |
           sudo apt-get update
