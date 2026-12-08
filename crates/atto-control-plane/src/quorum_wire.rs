@@ -15,7 +15,7 @@ pub enum Frame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodeError { Length, Header, Kind, Flag, Ballot, Identity }
+pub enum DecodeError { Length, Header, Kind, Flag, Ballot, Identity, Authentication }
 
 fn ballot_ok(b: u64) -> bool { b >> 16 != 0 && b as u16 != 0 }
 
@@ -65,6 +65,20 @@ impl Frame {
             }
         }
         out
+    }
+
+    /// Parse and authenticate with the pinned membership, before any dispatch.
+    /// A verified response still requires the corresponding quorum validator.
+    pub fn decode_authenticated(bytes: &[u8], membership: &crate::phase_one::Membership) -> Result<Self, DecodeError> {
+        let frame = Self::decode(bytes)?;
+        let ok = match &frame {
+            Self::Prepare(p) => membership.verify_prepare(p),
+            Self::Promise(p) => membership.verify_promise(p),
+            Self::Accept(p) => membership.verify_accept(p),
+            Self::Receipt(p) => membership.verify_receipt(p),
+        };
+        if !ok { return Err(DecodeError::Authentication); }
+        Ok(frame)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
@@ -130,6 +144,20 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn authenticated_decode_rejects_tampered_frame() {
+        use crate::phase_one::{test_membership, test_proposer_key};
+        let m = test_membership([9;16], &[1,2,3]);
+        let request = m.sign_prepare(65537, &test_proposer_key(1)).unwrap();
+        let frame = Frame::Prepare(request);
+        let bytes = frame.encode();
+        assert_eq!(Frame::decode_authenticated(&bytes, &m), Ok(frame));
+        let mut bad = bytes;
+        bad[124] ^= 1;
+        assert!(Frame::decode(&bad).is_ok());
+        assert_eq!(Frame::decode_authenticated(&bad, &m), Err(DecodeError::Authentication));
+    }
+
     #[test]
     fn canonical_lengths_and_truncation() {
         let domain = [9;16];
