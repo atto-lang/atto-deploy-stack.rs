@@ -184,3 +184,5 @@ mod tests {
         assert!(Roster::new([0;16],&entries).is_err());
     }
 }
+
+pub mod decision_journal;
