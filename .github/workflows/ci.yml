@@ -121,5 +121,7 @@ jobs:
         run: python3 formal/verify_inductive_models.py
       - name: Prove refill-expiry arithmetic and detect rounding defects
         run: python3 formal/verify_rate_deadline_v30.py
+      - name: Prove full-width ballot allocation and exhaustion
+        run: python3 formal/verify_ballot_width_v31.py
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
