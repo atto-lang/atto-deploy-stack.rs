@@ -127,6 +127,9 @@ fn observed_group<'a>(
     Ok(entry)
 }
 
+// These are internal reference operations, not authenticated user actions.
+const AUDIT_PRINCIPAL: &str = "control-plane:desired-scale-reference";
+
 impl OperationLedger {
     pub fn desired_scale(&self, process: Uuid, group: &str) -> Result<Option<DesiredScale>> {
         validate_target(process, group)?;
@@ -159,6 +162,11 @@ impl OperationLedger {
             params![process.to_string(), group, next, replicas],
         )?;
         let row = load(&tx, process, group)?.context("desired row missing")?;
+        super::insert_event(
+            &tx, None, AUDIT_PRINCIPAL, "desired_scale.set",
+            &format!("process:{process}/group:{group}"), "recorded", None, None, None,
+            &format!("Desired revision {next}, replicas {replicas}"), super::now_ms()?,
+        )?;
         tx.commit()?;
         Ok(row)
     }
@@ -205,6 +213,11 @@ impl OperationLedger {
             params![serde_json::to_string(&ticket)?, process.to_string(), group],
         )?;
         ensure!(changed == 1, "reservation publication conflict");
+        super::insert_event(
+            &tx, None, AUDIT_PRINCIPAL, "desired_scale.reserve",
+            &format!("process:{process}/group:{group}"), "reserved", None, None, None,
+            &format!("Reserved desired revision {}", ticket.revision), super::now_ms()?,
+        )?;
         tx.commit()?;
         Ok(Decision::Reserved(ticket))
     }
@@ -283,6 +296,11 @@ impl OperationLedger {
             ],
         )?;
         ensure!(changed == 1, "reservation settlement conflict");
+        super::insert_event(
+            &tx, Some(record.operation_id), AUDIT_PRINCIPAL, "desired_scale.settle",
+            &format!("process:{process}/group:{group}"), "settled", None, None, None,
+            &format!("Settled desired revision {}", ticket.revision), super::now_ms()?,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -331,6 +349,33 @@ mod tests {
             }],
             accounting_consistent: true,
         }
+    }
+
+    #[test]
+    fn audit_failure_rolls_back_desired_revision_and_reservation() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        let observed = snapshot(process, Uuid::new_v4());
+        ledger.set_desired_scale(process, "workers", 0, 2).unwrap();
+        {
+            let connection = ledger.lock().unwrap();
+            connection.execute_batch(
+                "CREATE TRIGGER reject_desired_audit BEFORE INSERT ON audit_events
+                 WHEN NEW.action LIKE 'desired_scale.%'
+                 BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END;"
+            ).unwrap();
+        }
+        assert!(ledger.set_desired_scale(process, "workers", 1, 3).is_err());
+        assert!(ledger.reserve_desired_scale(process, "workers", &observed).is_err());
+        let row = ledger.desired_scale(process, "workers").unwrap().unwrap();
+        assert_eq!(row.revision, 1);
+        assert_eq!(row.replicas, 2);
+        assert!(row.pending.is_none());
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 1);
+        ledger.lock().unwrap().execute_batch("DROP TRIGGER reject_desired_audit").unwrap();
+        assert!(matches!(ledger.reserve_desired_scale(process, "workers", &observed).unwrap(), Decision::Reserved(_)));
+        assert!(matches!(ledger.reserve_desired_scale(process, "workers", &observed).unwrap(), Decision::Recover(_)));
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
     }
 
     #[test]
