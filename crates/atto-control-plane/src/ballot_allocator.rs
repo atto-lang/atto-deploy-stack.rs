@@ -7,7 +7,8 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{path::Path, time::Duration};
 use crate::durable_acceptor::{create_private_file, private_path};
-use crate::phase_one::{Membership, SignedPromise};
+use crate::phase_one::{Membership, SignedPromise, SignedPrepare};
+use ring::signature::Ed25519KeyPair;
 
 /// Smallest ballot with this proposer suffix strictly greater than both inputs.
 /// Zero is the unallocated sentinel. A nonzero ballot has a nonzero round.
@@ -39,7 +40,7 @@ impl BallotAllocator {
     pub fn provision(path: &Path, membership: &Membership, proposer: u16) -> Result<Self> {
         let domain = membership.domain();
         let roster = membership.fingerprint();
-        ensure!(proposer != 0, "invalid proposer enrollment");
+        ensure!(membership.contains_proposer(proposer), "invalid proposer enrollment");
         create_private_file(path)?;
         let mut s = Self::connect(path, domain, proposer, roster)?;
         let tx = s.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -64,6 +65,7 @@ impl BallotAllocator {
     pub fn open(path: &Path, membership: &Membership, proposer: u16) -> Result<Self> {
         let domain = membership.domain();
         let roster = membership.fingerprint();
+        ensure!(membership.contains_proposer(proposer), "invalid proposer enrollment");
         let s = Self::connect(path, domain, proposer, roster)?;
         Self::read(&s.db, domain, proposer, roster)?;
         Ok(s)
@@ -111,6 +113,16 @@ impl BallotAllocator {
         ensure!(n == 1, "enrollment changed or missing");
         tx.commit().context("ballot commit failed; do not use candidate")?;
         Ok(candidate)
+    }
+
+    /// Reserve a durable ballot before signing its phase-one request.
+    pub fn allocate_prepare(&mut self, membership: &Membership, key: &Ed25519KeyPair, observed_floor: u64) -> Result<SignedPrepare> {
+        ensure!(membership.domain() == self.domain && membership.fingerprint() == self.roster, "prepare membership mismatch");
+        // Validate key before consuming a ballot.
+        membership.sign_prepare((1u64 << 16) | u64::from(self.proposer), key)
+            .map_err(|e| anyhow::anyhow!("proposer key rejected: {e:?}"))?;
+        let ballot = self.allocate(observed_floor)?;
+        membership.sign_prepare(ballot, key).map_err(|e| anyhow::anyhow!("prepare signing rejected: {e:?}"))
     }
 
     /// Persist the phase-2 proposal for the currently allocated ballot.
