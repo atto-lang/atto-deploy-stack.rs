@@ -21,3 +21,6 @@ jobs:
           done
       - name: Exhaustive graph model
         run: node formal/verify_topology_graph.mjs
+
+      - name: Bounded migration model
+        run: node formal/verify_topology_migration.mjs

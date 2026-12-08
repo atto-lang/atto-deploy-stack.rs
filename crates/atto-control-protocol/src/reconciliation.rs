@@ -1,9 +1,10 @@
-//! Candidate operation observation admission; not yet wired into the durable ledger.
+//! Receipt-bound operation observation admission.
 //! The caller must authenticate the runtime and compare/commit within one transaction.
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiptIdentity {
     pub process_id: Uuid,
     pub process_generation: Uuid,
@@ -20,7 +21,8 @@ impl ReceiptIdentity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Progress {
     Pending,
     Accepted,
@@ -35,6 +37,32 @@ pub struct Observation {
     pub identity: ReceiptIdentity,
     pub sequence: u64,
     pub progress: Progress,
+}
+
+/// Optional v2 status route. Decimal text preserves every u64 in JSON/JS.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservationResponse {
+    pub api_version: u16,
+    pub identity: ReceiptIdentity,
+    pub sequence: String,
+    pub progress: Progress,
+}
+
+impl ObservationResponse {
+    pub fn validate(self, expected: ReceiptIdentity) -> Option<Observation> {
+        if self.api_version != crate::API_VERSION || !expected.valid() || self.identity != expected
+            || self.sequence.len() > 20
+        {
+            return None;
+        }
+        let sequence = self.sequence.parse::<u64>().ok()?;
+        if sequence == 0 || sequence.to_string() != self.sequence
+            || !matches!(self.progress, Progress::Running | Progress::Converged | Progress::Failed)
+        {
+            return None;
+        }
+        Some(Observation { identity: self.identity, sequence, progress: self.progress })
+    }
 }
 
 /// Pure admission predicate. Unknown, stale, foreign, and contradictory reports

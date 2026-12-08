@@ -120,6 +120,24 @@ impl HttpRuntimeClient {
         decode_response(response).await
     }
 
+    /// Query the registered runtime only, using its original boot and receipt.
+    pub async fn operation_observation(
+        &self,
+        target: &RuntimeTarget,
+        expected: atto_control_protocol::reconciliation::ReceiptIdentity,
+    ) -> anyhow::Result<atto_control_protocol::reconciliation::Observation> {
+        anyhow::ensure!(target.process_id.0 == expected.process_id, "runtime target mismatch");
+        let mut endpoint = Self::endpoint(target, &format!("operations/{}", expected.runtime_operation_id))?;
+        endpoint.query_pairs_mut()
+            .append_pair("process_generation", &expected.process_generation.to_string())
+            .append_pair("idempotency_key", &expected.idempotency_key.to_string());
+        let response = self.client.get(endpoint)
+            .bearer_auth(target.token.as_ref()).send().await
+            .context("poll registered runtime operation")?;
+        let wire: atto_control_protocol::reconciliation::ObservationResponse = decode_response(response).await?;
+        wire.validate(expected).ok_or_else(|| anyhow!("invalid runtime operation observation"))
+    }
+
     async fn post_json<B: serde::Serialize + Sync, T: serde::de::DeserializeOwned>(
         &self,
         target: &RuntimeTarget,
