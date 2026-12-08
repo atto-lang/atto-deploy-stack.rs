@@ -9,6 +9,7 @@ pub mod ledger;
 pub mod phase_one;
 pub mod quorum_acceptor;
 pub mod quorum_wire;
+pub mod quorum_stream;
 pub mod runtime;
 pub mod ui;
 
