@@ -15,6 +15,7 @@ MODELS = {
     'MultiSlotCapacity.smt2': ['unsat'] * 8 + ['sat'] * 4,
     'MultiProvider.smt2': ['unsat'] * 9 + ['sat'] * 4,
     'ProducerRetention.smt2': ['unsat'] * 9 + ['sat'] * 4,
+    'MembershipFence.smt2': ['unsat'] * 8 + ['sat'] * 3,
 }
 
 
