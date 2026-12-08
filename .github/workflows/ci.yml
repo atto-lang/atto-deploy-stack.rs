@@ -50,6 +50,10 @@ jobs:
       - run: node formal/ownership_epoch_v7.mjs
       - run: node formal/quorum_authority_v8.mjs
       - run: node formal/verify_async_quorum.mjs
+      - name: Compile and compare full-width acceptor Wasm reference
+        run: |
+          clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=decision -Wl,--export=next_p -Wl,--export=next_a -Wl,--export=next_v -O2 formal/quorum_width.c -o /tmp/quorum-width.wasm
+          node formal/verify_quorum_width.mjs /tmp/quorum-width.wasm
       - run: node formal/durable_quorum_v9.mjs
       - run: python3 formal/durable_quorum_v9_reference.py
       - run: python3 formal/verify_capacity_sqlite.py
