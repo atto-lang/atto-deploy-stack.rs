@@ -152,6 +152,24 @@ fn observed_group<'a>(
     Ok(entry)
 }
 
+/// Preflight only. The supervisor must repeat boot/generation checks atomically
+/// with the actual mutation; a local snapshot is not a distributed lock.
+pub(crate) fn validate_dispatch_snapshot(
+    process: Uuid, group: &str, ticket: &Reservation, snapshot: &ProcessSnapshot,
+) -> Result<()> {
+    let observed = observed_group(process, group, snapshot)?;
+    ensure!(
+        snapshot.process_generation == ticket.request.expected_process_generation
+            && snapshot.sampled_at_unix_ms >= ticket.observed_at_unix_ms
+            && observed.generation == ticket.request.expected_generation
+            && observed.ready_replicas <= observed.desired_replicas
+            && observed.starting_replicas <= observed.desired_replicas
+            && observed.failed_replicas <= observed.desired_replicas,
+        "reservation preflight fence failed"
+    );
+    Ok(())
+}
+
 // These are internal reference operations, not authenticated user actions.
 const AUDIT_PRINCIPAL: &str = "control-plane:desired-scale-reference";
 
@@ -501,6 +519,22 @@ mod tests {
         assert!(matches!(ledger.reserve_desired_scale(process, "workers", &observed).unwrap(), Decision::Reserved(_)));
         assert!(matches!(ledger.reserve_desired_scale(process, "workers", &observed).unwrap(), Decision::Recover(_)));
         assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
+    }
+
+    #[test]
+    fn dispatch_preflight_rejects_changed_generation_and_boot() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        let mut observed = snapshot(process, Uuid::new_v4());
+        ledger.set_desired_scale(process, "workers", 0, 2).unwrap();
+        let Decision::Reserved(ticket) = ledger.reserve_desired_scale(process, "workers", &observed).unwrap()
+        else { panic!("expected reservation"); };
+        assert!(validate_dispatch_snapshot(process, "workers", &ticket, &observed).is_ok());
+        observed.groups[0].generation += 1;
+        assert!(validate_dispatch_snapshot(process, "workers", &ticket, &observed).is_err());
+        observed.groups[0].generation -= 1;
+        observed.process_generation = Uuid::new_v4();
+        assert!(validate_dispatch_snapshot(process, "workers", &ticket, &observed).is_err());
     }
 
     #[test]
