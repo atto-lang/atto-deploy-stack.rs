@@ -66,6 +66,8 @@ jobs:
           "$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_signed_promises_v22.py
           "$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_prepare_requests_v23.py
       - run: node formal/verify_prepare_admission_v23.mjs
+      - run: node formal/verify_decision_v24.mjs
+      - run: '"$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_phase_two_v24.py'
       - run: node formal/verify_async_quorum_durable.mjs
       - run: python3 formal/durable_ballot_v10_reference.py
       - run: node formal/immutable_proposal_v11.mjs
