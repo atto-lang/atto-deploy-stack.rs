@@ -5,7 +5,8 @@
 //! proposal only; this module does not validate the phase-1 quorum.
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
-use std::{fs::OpenOptions, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
+use crate::durable_acceptor::{create_private_file, private_path};
 
 /// Smallest ballot with this proposer suffix strictly greater than both inputs.
 /// Zero is the unallocated sentinel. A nonzero ballot has a nonzero round.
@@ -35,7 +36,7 @@ impl BallotAllocator {
     /// Explicit initial enrollment; never reset or recreate an existing store.
     pub fn provision(path: &Path, domain: [u8; 16], proposer: u16) -> Result<Self> {
         ensure!(domain != [0; 16] && proposer != 0, "invalid proposer enrollment");
-        OpenOptions::new().write(true).create_new(true).open(path)?;
+        create_private_file(path)?;
         let mut s = Self::connect(path, domain, proposer)?;
         let tx = s.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
@@ -63,6 +64,7 @@ impl BallotAllocator {
 
     fn connect(path: &Path, domain: [u8; 16], proposer: u16) -> Result<Self> {
         ensure!(domain != [0; 16] && proposer != 0, "invalid proposer enrollment");
+        private_path(path, true)?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(Duration::from_secs(5))?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
@@ -155,9 +157,37 @@ mod tests {
         assert_eq!(next_ballot(u64::MAX, 0, u16::MAX), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn proposer_paths_fail_closed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("ballot.sqlite");
+        let sidecar = dir.path().join("ballot.sqlite-wal");
+        std::fs::write(&sidecar, b"orphan").unwrap();
+        assert!(BallotAllocator::provision(&path, [1; 16], 7).is_err());
+        assert!(!path.exists());
+        std::fs::remove_file(&sidecar).unwrap();
+        drop(BallotAllocator::provision(&path, [1; 16], 7).unwrap());
+        let alias = dir.path().join("alias");
+        symlink(&path, &alias).unwrap();
+        assert!(BallotAllocator::open(&alias, [1; 16], 7).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(BallotAllocator::open(&path, [1; 16], 7).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(BallotAllocator::open(&path, [1; 16], 7).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(BallotAllocator::open(&path, [1; 16], 7).is_ok());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn binding_replay_and_supersession() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("bound.sqlite");
         let mut a = BallotAllocator::provision(&path, [1; 16], 7).unwrap();
         assert!(a.bind(0, [1; 32]).is_err());
@@ -176,9 +206,11 @@ mod tests {
         assert!(b.bind(next, [2; 32]).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn independent_connections_bind_once() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("bound.sqlite");
         let mut a = BallotAllocator::provision(&path, [1; 16], 7).unwrap();
         let mut b = BallotAllocator::open(&path, [1; 16], 7).unwrap();
@@ -189,9 +221,11 @@ mod tests {
         assert!(a.bind(ballot + 65536, [1; 32]).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn reopen_and_independent_connections() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("ballots.sqlite");
         let mut a = BallotAllocator::provision(&path, [1; 16], 7).unwrap();
         let mut b = BallotAllocator::open(&path, [1; 16], 7).unwrap();
