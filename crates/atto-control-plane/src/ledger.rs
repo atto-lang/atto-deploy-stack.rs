@@ -20,7 +20,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 3;
+#[path = "desired_scale.rs"]
+pub mod desired_scale;
+
+const SCHEMA_VERSION: i64 = 4;
 
 use atto_control_protocol::reconciliation::{Observation, Progress, ReceiptIdentity, admit_observation};
 const MAX_SUMMARY_BYTES: usize = 512;
@@ -57,18 +60,6 @@ impl OperationStatus {
         }
     }
 
-    fn allows(&self, next: &Self) -> bool {
-        matches!(
-            (self, next),
-            (Self::Pending, Self::Accepted)
-                | (Self::Pending, Self::Failed)
-                | (Self::Accepted, Self::Running)
-                | (Self::Accepted, Self::Converged)
-                | (Self::Accepted, Self::Failed)
-                | (Self::Running, Self::Converged)
-                | (Self::Running, Self::Failed)
-        )
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -273,6 +264,7 @@ impl OperationLedger {
                 )?;
             }
         }
+        desired_scale::initialize(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -375,64 +367,6 @@ impl OperationLedger {
             },
             false,
         ))
-    }
-
-    /// Records a legal state transition and its audit event in one transaction.
-    pub fn transition(
-        &self,
-        operation_id: Uuid,
-        next: OperationStatus,
-        decision: &str,
-        reason_code: Option<&str>,
-        safe_summary: &str,
-    ) -> anyhow::Result<OperationRecord> {
-        validate_field("decision", decision, 64)?;
-        if let Some(code) = reason_code {
-            validate_field("reason code", code, 128)?;
-        }
-        validate_summary(safe_summary)?;
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = load_operation(&tx, operation_id)?
-            .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
-        if !current.status.allows(&next) {
-            bail!(
-                "illegal operation transition: {} -> {}",
-                current.status.as_str(),
-                next.as_str()
-            );
-        }
-        let now = now_ms()?;
-        tx.execute(
-            "UPDATE operations SET status=?1,updated_at_unix_ms=?2,failure_code=?3
-             WHERE operation_id=?4",
-            params![
-                next.as_str(),
-                now as i64,
-                reason_code,
-                operation_id.to_string()
-            ],
-        )?;
-        insert_event(
-            &tx,
-            Some(operation_id),
-            &current.principal,
-            "operation.transition",
-            &current.target,
-            decision,
-            reason_code,
-            None,
-            None,
-            safe_summary,
-            now,
-        )?;
-        tx.commit()?;
-
-        let mut updated = current;
-        updated.status = next;
-        updated.updated_at_unix_ms = now;
-        updated.failure_code = reason_code.map(str::to_owned);
-        Ok(updated)
     }
 
     /// Atomically stores the runtime operation receipt and the accepted transition.
@@ -1317,47 +1251,14 @@ mod tests {
     }
 
     #[test]
-    fn transitions_are_monotonic_and_terminal_states_cannot_reopen() {
+    fn definitive_rejection_cannot_overwrite_receipt() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
-        ledger
-            .transition(
-                record.operation_id,
-                OperationStatus::Accepted,
-                "accepted",
-                None,
-                "Runtime accepted operation",
-            )
-            .unwrap();
-        ledger
-            .transition(
-                record.operation_id,
-                OperationStatus::Running,
-                "running",
-                None,
-                "Runtime is reconciling desired replicas",
-            )
-            .unwrap();
-        ledger
-            .transition(
-                record.operation_id,
-                OperationStatus::Converged,
-                "converged",
-                None,
-                "Ready replicas match desired replicas",
-            )
-            .unwrap();
-        assert!(
-            ledger
-                .transition(
-                    record.operation_id,
-                    OperationStatus::Running,
-                    "running",
-                    None,
-                    "reopened",
-                )
-                .is_err()
-        );
+        let receipt = Uuid::new_v4();
+        ledger.accept_runtime_operation(record.operation_id, receipt, 1, "accepted").unwrap();
+        let after = ledger.record_runtime_rejection(record.operation_id, "rejected", "late rejection").unwrap();
+        assert_eq!(after.status, OperationStatus::Accepted);
+        assert_eq!(after.runtime_operation_id, Some(receipt));
     }
 
     #[test]
