@@ -21,6 +21,7 @@ MODELS = {
     'PhaseOne.smt2': ['unsat','sat','unsat','unsat','sat','sat','unsat','sat'],
     'SignedDecision.smt2': ['unsat'] * 8 + ['sat'] * 4,
     'DecisionRecovery.smt2': ['unsat'] * 8 + ['sat'] * 4,
+    'DecisionMarker.smt2': ['unsat'] * 8 + ['sat'] * 3,
 }
 
 
