@@ -195,11 +195,12 @@ impl OperationLedger {
                 idempotency_key: Uuid::new_v4(),
             },
         };
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE desired_scale_v1 SET pending_json=?1
              WHERE process_id=?2 AND group_name=?3 AND pending_json IS NULL",
             params![serde_json::to_string(&ticket)?, process.to_string(), group],
         )?;
+        ensure!(changed == 1, "reservation publication conflict");
         tx.commit()?;
         Ok(Decision::Reserved(ticket))
     }
@@ -215,9 +216,9 @@ impl OperationLedger {
         snapshot: &ProcessSnapshot,
     ) -> Result<()> {
         validate_target(process, group)?;
-        let observed = observed_group(process, group, snapshot)?;
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let observed = observed_group(process, group, snapshot)?;
         let row = load(&tx, process, group)?.context("desired row missing")?;
         let ticket = row.pending.context("no pending reservation")?;
         let request = &ticket.request;
@@ -260,11 +261,16 @@ impl OperationLedger {
                 && record.request_fingerprint == fingerprint,
             "matching converged receipt required"
         );
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE desired_scale_v1 SET pending_json=NULL
-             WHERE process_id=?1 AND group_name=?2",
-            params![process.to_string(), group],
+             WHERE process_id=?1 AND group_name=?2 AND pending_json=?3",
+            params![
+                process.to_string(),
+                group,
+                serde_json::to_string(&ticket)?
+            ],
         )?;
+        ensure!(changed == 1, "reservation settlement conflict");
         tx.commit()?;
         Ok(())
     }
