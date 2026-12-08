@@ -72,6 +72,7 @@ jobs:
       - run: node formal/verify_connection_admission_v27.mjs
       - run: node formal/verify_quorum_rate_v28.mjs
       - run: node formal/verify_quorum_rate_arithmetic_v28.mjs
+      - run: node formal/verify_rate_expiry_v29.mjs
       - run: python3 formal/verify_connection_admission_v27.py
       - run: '"$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_quorum_stream_v26.py'
       - name: Compile and execute standalone wire Wasm reference
