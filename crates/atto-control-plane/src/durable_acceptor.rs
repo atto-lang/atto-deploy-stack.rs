@@ -6,6 +6,39 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{fs::OpenOptions, path::Path, time::Duration};
 
+// Requires a trusted owner-only directory. This does not defeat a malicious
+// same-UID process or an administrator replacing the directory/ancestor.
+#[cfg(unix)]
+fn private_path(path: &Path, require_file: bool) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = path.parent().context("acceptor directory required")?;
+    let dir = std::fs::symlink_metadata(parent)?;
+    let uid = unsafe { libc::geteuid() };
+    ensure!(dir.is_dir() && dir.uid() == uid && dir.mode() & 0o077 == 0,
+        "acceptor directory must be owner-only and not a symlink");
+    let check = |p: &Path, required: bool| -> Result<()> {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) => ensure!(m.is_file() && m.uid() == uid && m.nlink() == 1
+                && m.mode() & 0o077 == 0, "unsafe acceptor file or sidecar"),
+            Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    };
+    check(path, require_file)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        check(Path::new(&sidecar), false)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn private_path(_path: &Path, _require_file: bool) -> Result<()> {
+    anyhow::bail!("owner-only acceptor storage policy requires Unix")
+}
+
 pub struct DurableAcceptor {
     db: Connection,
     identity: [u8; 16],
@@ -15,7 +48,15 @@ impl DurableAcceptor {
     /// Explicit provisioning only. Existing paths are never reinitialized.
     pub fn provision(path: &Path, identity: [u8; 16]) -> Result<Self> {
         ensure!(identity != [0; 16], "nil acceptor identity");
-        OpenOptions::new().write(true).create_new(true).open(path)?;
+        private_path(path, false)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        options.open(path)?;
         let mut store = Self::connect(path, identity)?;
         let tx = store.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("quorum_schema.sql"))?;
@@ -36,6 +77,7 @@ impl DurableAcceptor {
 
     fn connect(path: &Path, identity: [u8; 16]) -> Result<Self> {
         ensure!(identity != [0; 16], "nil acceptor identity");
+        private_path(path, true)?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(Duration::from_secs(5))?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
@@ -101,6 +143,35 @@ impl DurableAcceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_paths_fail_closed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("acceptor.sqlite");
+        let a = DurableAcceptor::provision(&path, [1; 16]).unwrap();
+        drop(a);
+        let alias = dir.path().join("alias.sqlite");
+        symlink(&path, &alias).unwrap();
+        assert!(DurableAcceptor::open(&alias, [1; 16]).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sidecar = dir.path().join("acceptor.sqlite-wal");
+        symlink(&alias, &sidecar).unwrap();
+        assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(DurableAcceptor::open(&path, [1; 16]).is_ok());
+    }
 
     #[test]
     fn recovery_preserves_full_width_promise_and_value() {
