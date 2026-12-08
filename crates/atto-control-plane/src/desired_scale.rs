@@ -13,6 +13,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reservation {
     pub revision: i64,
+    pub observed_at_unix_ms: u64,
     pub request: ScaleGroupRequest,
 }
 
@@ -75,6 +76,7 @@ fn load(connection: &Connection, process: Uuid, group: &str) -> Result<Option<De
             ensure!(
                 ticket.revision > 0
                     && ticket.revision <= revision
+                    && ticket.observed_at_unix_ms > 0
                     && ticket.request.api_version == API_VERSION
                     && !ticket.request.idempotency_key.is_nil()
                     && !ticket.request.expected_process_generation.is_nil()
@@ -92,6 +94,12 @@ fn load(connection: &Connection, process: Uuid, group: &str) -> Result<Option<De
     .transpose()
 }
 
+const MAX_OBSERVATION_AGE_MS: u64 = 5_000;
+
+fn fresh(sample: u64, now: u64) -> bool {
+    sample > 0 && now.checked_sub(sample).is_some_and(|age| age <= MAX_OBSERVATION_AGE_MS)
+}
+
 fn observed_group<'a>(
     process: Uuid,
     group: &str,
@@ -103,6 +111,10 @@ fn observed_group<'a>(
             && !snapshot.process_generation.is_nil()
             && snapshot.accounting_consistent,
         "untrusted or inconsistent observation"
+    );
+    ensure!(
+        fresh(snapshot.sampled_at_unix_ms, super::now_ms()?),
+        "observation timestamp is stale or in the future"
     );
     let mut matching = snapshot.groups.iter().filter(|g| g.name == group);
     let entry = matching.next().context("group not observed")?;
@@ -171,12 +183,10 @@ impl OperationLedger {
         if observed.desired_replicas == row.replicas {
             return Ok(Decision::ObserveOnly);
         }
-        ensure!(
-            observed.generation < u64::MAX,
-            "group generation exhausted"
-        );
+        ensure!(observed.generation < u64::MAX, "group generation exhausted");
         let ticket = Reservation {
             revision: row.revision,
+            observed_at_unix_ms: snapshot.sampled_at_unix_ms,
             request: ScaleGroupRequest {
                 api_version: API_VERSION,
                 desired_replicas: row.replicas,
@@ -214,6 +224,7 @@ impl OperationLedger {
         ensure!(request.idempotency_key == key, "reservation identity mismatch");
         ensure!(
             snapshot.process_generation == request.expected_process_generation
+                && snapshot.sampled_at_unix_ms > ticket.observed_at_unix_ms
                 && observed.generation > request.expected_generation
                 && observed.desired_replicas == request.desired_replicas
                 && observed.ready_replicas == request.desired_replicas
@@ -240,9 +251,10 @@ impl OperationLedger {
         ensure!(
             record.status == OperationStatus::Converged
                 && record.runtime_operation_id.is_some_and(|id| !id.is_nil())
-                && record.runtime_accepted_at_unix_ms.is_some_and(|accepted| {
-                    accepted > 0 && snapshot.sampled_at_unix_ms >= accepted
+                && record.runtime_accepted_at_unix_ms.is_some_and(|at| {
+                    at > 0 && at <= snapshot.sampled_at_unix_ms
                 })
+                && record.principal == "shared-token:local-operator"
                 && record.kind == "scale_group"
                 && record.target == target
                 && record.request_fingerprint == fingerprint,
@@ -269,7 +281,7 @@ mod tests {
             process_id: ProcessId(process),
             process_generation: boot,
             runtime_version: "fixture".into(),
-            sampled_at_unix_ms: 1,
+            sampled_at_unix_ms: super::super::now_ms().unwrap(),
             uptime_ms: 1,
             actor_count: 1,
             running_actor_count: 1,
@@ -300,6 +312,43 @@ mod tests {
                 state_model: GroupStateModel::Stateless,
             }],
             accounting_consistent: true,
+        }
+    }
+
+    #[test]
+    fn freshness_boundaries_fail_closed() {
+        assert!(!fresh(0, 0));
+        assert!(!fresh(10, 9));
+        assert!(fresh(10, 10));
+        assert!(fresh(10, 5_010));
+        assert!(!fresh(10, 5_011));
+        assert!(fresh(u64::MAX, u64::MAX));
+        assert!(!fresh(u64::MAX, 1));
+    }
+
+    #[test]
+    fn competing_connections_reserve_only_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let process = Uuid::new_v4();
+        let observed = snapshot(process, Uuid::new_v4());
+        let first = OperationLedger::open(&path).unwrap();
+        first.set_desired_scale(process, "workers", 0, 2).unwrap();
+        let second = OperationLedger::open(&path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                barrier.wait();
+                first.reserve_desired_scale(process, "workers", &observed)
+            });
+            barrier.wait();
+            let b = second.reserve_desired_scale(process, "workers", &observed);
+            (worker.join().unwrap().unwrap(), b.unwrap())
+        });
+        match (a, b) {
+            (Decision::Reserved(x), Decision::Recover(y))
+            | (Decision::Recover(x), Decision::Reserved(y)) => assert_eq!(x, y),
+            _ => panic!("expected exactly one reservation"),
         }
     }
 
@@ -399,7 +448,12 @@ mod tests {
             })
             .unwrap();
         ledger
-            .accept_runtime_operation(record.operation_id, Uuid::new_v4(), 2, "accepted")
+            .accept_runtime_operation(
+                record.operation_id,
+                Uuid::new_v4(),
+                ticket.observed_at_unix_ms,
+                "accepted",
+            )
             .unwrap();
         observed.groups[0].desired_replicas = 2;
         observed.groups[0].ready_replicas = 2;
@@ -418,13 +472,22 @@ mod tests {
                 "fixture convergence",
             )
             .unwrap();
-        // A snapshot predating the runtime acceptance is not convergence evidence.
         assert!(
             ledger
                 .settle_desired_scale(process, "workers", key, &observed)
                 .is_err()
         );
-        observed.sampled_at_unix_ms = 2;
+        // Wait only for the wall clock to advance one millisecond; the
+        // reservation and acceptance timestamps are intentionally identical.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            observed.sampled_at_unix_ms = super::super::now_ms().unwrap();
+            if observed.sampled_at_unix_ms > ticket.observed_at_unix_ms {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "clock did not advance");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         ledger
             .settle_desired_scale(process, "workers", key, &observed)
             .unwrap();
