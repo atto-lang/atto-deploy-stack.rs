@@ -33,6 +33,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/quorum-v22-venv"
           "$RUNNER_TEMP/quorum-v22-venv/bin/python" -m pip install cryptography==46.0.4
           "$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_signed_promises_v22.py
+          "$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_prepare_requests_v23.py
+      - run: node formal/verify_prepare_admission_v23.mjs
       - run: node formal/verify_async_quorum.mjs
       - run: node formal/verify_async_quorum_durable.mjs
       - run: python3 formal/durable_ballot_v10_reference.py
