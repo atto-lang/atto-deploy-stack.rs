@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use atto_control_protocol::{GroupStateModel, validate_resource_name};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, io::Read, path::Path};
@@ -97,7 +97,11 @@ struct Plan<'a> {
     desired_manifest: &'a Manifest,
 }
 
-fn main() -> Result<()> {
+#[path = "atto-topology/live.rs"]
+mod live;
+
+#[tokio::main]
+async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [cmd, path] if cmd == "validate" || cmd == "plan" => {
@@ -109,7 +113,7 @@ fn main() -> Result<()> {
                 println!("valid");
             }
         }
-        _ => bail!("usage: atto-topology validate|plan MANIFEST.json"),
+        _ => live::run(&args).await?,
     }
     Ok(())
 }
