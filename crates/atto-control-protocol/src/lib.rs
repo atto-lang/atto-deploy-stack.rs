@@ -538,7 +538,6 @@ pub mod observability {
     }
 }
 
-
 /// Scalar wire building blocks for the canonical actor-memory contract.
 /// This is deliberately separate from the existing v2 numeric snapshot.
 /// A backend must substantiate a metric before marking it Supported.
@@ -665,9 +664,15 @@ pub mod canonical_memory {
                 r#"{"state":"unknown"}"#,
                 r#"{"state":"supported","value":"1","value":"2"}"#,
             ] {
-                assert!(serde_json::from_str::<MemoryMetric>(wire).is_err(), "{wire}");
+                assert!(
+                    serde_json::from_str::<MemoryMetric>(wire).is_err(),
+                    "{wire}"
+                );
             }
-            let oversized = format!(r#"{{"state":"supported","value":"{}"}}"#, "9".repeat(100_000));
+            let oversized = format!(
+                r#"{{"state":"supported","value":"{}"}}"#,
+                "9".repeat(100_000)
+            );
             assert!(serde_json::from_str::<MemoryMetric>(&oversized).is_err());
         }
     }
