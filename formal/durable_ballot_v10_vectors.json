@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "scope": "pure unsigned ballot allocation; no compiler execution claimed",
+  "ballot_encoding": "decimal strings, unsigned 64 bit; nonzero 48-bit round and nonzero 16-bit externally assigned proposer ID",
+  "backends": [
+    "java",
+    "rs",
+    "llvm",
+    "net",
+    "cranelift",
+    "wasm",
+    "js",
+    "forge",
+    "wasmtime"
+  ],
+  "cases": [
+    {
+      "id": "initial",
+      "last": "0",
+      "floor": "0",
+      "proposer": 1,
+      "expected": "65537"
+    },
+    {
+      "id": "higher-suffix",
+      "last": "0",
+      "floor": "65537",
+      "proposer": 2,
+      "expected": "65538"
+    },
+    {
+      "id": "next-round",
+      "last": "65537",
+      "floor": "0",
+      "proposer": 1,
+      "expected": "131073"
+    },
+    {
+      "id": "zero-id",
+      "last": "0",
+      "floor": "0",
+      "proposer": 0,
+      "expected": null
+    },
+    {
+      "id": "foreign-last",
+      "last": "65537",
+      "floor": "0",
+      "proposer": 2,
+      "expected": null
+    },
+    {
+      "id": "zero-round",
+      "last": "1",
+      "floor": "0",
+      "proposer": 1,
+      "expected": null
+    },
+    {
+      "id": "signed-edge",
+      "last": "0",
+      "floor": "9223372036854775807",
+      "proposer": 1,
+      "expected": "9223372036854775809"
+    },
+    {
+      "id": "signed-floor",
+      "last": "0",
+      "floor": "9223372036854775808",
+      "proposer": 1,
+      "expected": "9223372036854775809"
+    },
+    {
+      "id": "max-available",
+      "last": "0",
+      "floor": "18446744073709551614",
+      "proposer": 65535,
+      "expected": "18446744073709551615"
+    },
+    {
+      "id": "max-exhausted",
+      "last": "18446744073709551615",
+      "floor": "0",
+      "proposer": 65535,
+      "expected": null
+    },
+    {
+      "id": "max-floor",
+      "last": "0",
+      "floor": "18446744073709551615",
+      "proposer": 1,
+      "expected": null
+    },
+    {
+      "id": "same-round-exhaustion",
+      "last": "0",
+      "floor": "18446744073709551614",
+      "proposer": 1,
+      "expected": null
+    }
+  ]
+}

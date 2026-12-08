@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod ballot_allocator;
 pub mod config;
 pub mod durable_acceptor;
 pub mod ledger;

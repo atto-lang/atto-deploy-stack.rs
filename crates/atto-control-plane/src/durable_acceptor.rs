@@ -9,7 +9,7 @@ use std::{fs::OpenOptions, path::Path, time::Duration};
 // Requires a trusted owner-only directory. This does not defeat a malicious
 // same-UID process or an administrator replacing the directory/ancestor.
 #[cfg(unix)]
-fn private_path(path: &Path, require_file: bool) -> Result<()> {
+pub(crate) fn private_path(path: &Path, require_file: bool) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let parent = path.parent().context("acceptor directory required")?;
     let dir = std::fs::symlink_metadata(parent)?;
@@ -35,7 +35,7 @@ fn private_path(path: &Path, require_file: bool) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn private_path(_path: &Path, _require_file: bool) -> Result<()> {
+pub(crate) fn private_path(_path: &Path, _require_file: bool) -> Result<()> {
     anyhow::bail!("owner-only acceptor storage policy requires Unix")
 }
 
