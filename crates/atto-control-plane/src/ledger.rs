@@ -855,9 +855,20 @@ mod tests {
             ledger.record_intent(&intent(key)).unwrap().0
         };
         let ledger = OperationLedger::open(&path).unwrap();
-        assert_eq!(ledger.get_operation_by_key(key).unwrap(), Some(first.clone()));
-        assert_eq!(ledger.get_operation(first.operation_id).unwrap(), Some(first));
-        assert!(ledger.get_operation_by_key(Uuid::new_v4()).unwrap().is_none());
+        assert_eq!(
+            ledger.get_operation_by_key(key).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            ledger.get_operation(first.operation_id).unwrap(),
+            Some(first)
+        );
+        assert!(
+            ledger
+                .get_operation_by_key(Uuid::new_v4())
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 1);
     }
 

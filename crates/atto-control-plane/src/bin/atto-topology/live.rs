@@ -242,12 +242,17 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
         }
         Command::Operation(operation) => {
-            let record: atto_control_plane::ledger::OperationRecord = serde_json::from_slice(&data)?;
-            ensure!(record.operation_id == operation, "operation identity mismatch");
+            let record: atto_control_plane::ledger::OperationRecord =
+                serde_json::from_slice(&data)?;
+            ensure!(
+                record.operation_id == operation,
+                "operation identity mismatch"
+            );
             println!("{}", serde_json::to_string_pretty(&record)?);
         }
         Command::OperationByKey(key) => {
-            let record: atto_control_plane::ledger::OperationRecord = serde_json::from_slice(&data)?;
+            let record: atto_control_plane::ledger::OperationRecord =
+                serde_json::from_slice(&data)?;
             ensure!(record.idempotency_key == key, "idempotency key mismatch");
             ensure!(!record.operation_id.is_nil(), "nil operation identity");
             println!("{}", serde_json::to_string_pretty(&record)?);
