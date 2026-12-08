@@ -20,7 +20,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+
+use atto_control_protocol::reconciliation::{Observation, Progress, ReceiptIdentity, admit_observation};
 const MAX_SUMMARY_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -202,6 +204,10 @@ impl OperationLedger {
                 correlation_id TEXT,
                 safe_summary TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS operation_observations (
+                operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id),
+                last_sequence BLOB NOT NULL CHECK(typeof(last_sequence)='blob' AND length(last_sequence)=8)
+            );
             CREATE INDEX IF NOT EXISTS audit_events_time_idx
                 ON audit_events(occurred_at_unix_ms DESC, sequence DESC);
             CREATE INDEX IF NOT EXISTS audit_events_operation_idx
@@ -382,7 +388,9 @@ impl OperationLedger {
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
         if !matches!(&current.status, OperationStatus::Pending) {
-            if current.runtime_operation_id == Some(runtime_operation_id) {
+            if current.runtime_operation_id == Some(runtime_operation_id)
+                && current.runtime_accepted_at_unix_ms == Some(accepted_at_unix_ms)
+            {
                 tx.commit()?;
                 return Ok(current);
             }
@@ -424,6 +432,88 @@ impl OperationLedger {
         updated.runtime_operation_id = Some(runtime_operation_id);
         updated.runtime_accepted_at_unix_ms = Some(accepted_at_unix_ms);
         updated.runtime_message = Some(message.to_owned());
+        Ok(updated)
+    }
+
+    /// Commit a receipt-bound runtime observation and its audit event atomically.
+    /// The caller must independently authenticate the runtime transport; this
+    /// method is not an externally exposed authorization endpoint.
+    pub fn reconcile_observation(
+        &self,
+        operation_id: Uuid,
+        authenticated: bool,
+        report: Observation,
+    ) -> anyhow::Result<OperationRecord> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_operation(&tx, operation_id)?
+            .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
+        // The v2 API records canonical UUIDs in the durable target before dispatch.
+        let mut segments = current.target.split('/');
+        let process_id = segments
+            .next()
+            .and_then(|part| part.strip_prefix("process:"))
+            .ok_or_else(|| anyhow!("missing durable process identity"))?;
+        let process_generation = segments
+            .next()
+            .and_then(|part| part.strip_prefix("process-generation:"))
+            .ok_or_else(|| anyhow!("missing durable process generation"))?;
+        let expected = ReceiptIdentity {
+            process_id: Uuid::parse_str(process_id)?,
+            process_generation: Uuid::parse_str(process_generation)?,
+            runtime_operation_id: current.runtime_operation_id
+                .ok_or_else(|| anyhow!("missing durable runtime receipt"))?,
+            idempotency_key: current.idempotency_key,
+        };
+        let previous: Option<Vec<u8>> = tx.query_row(
+            "SELECT last_sequence FROM operation_observations WHERE operation_id=?1",
+            [operation_id.to_string()],
+            |row| row.get(0),
+        ).optional()?;
+        let last_sequence = match previous {
+            Some(bytes) => u64::from_be_bytes(
+                bytes.as_slice().try_into().map_err(|_| anyhow!("invalid durable sequence"))?
+            ),
+            None => 0,
+        };
+        let progress = match current.status {
+            OperationStatus::Pending => Progress::Pending,
+            OperationStatus::Accepted => Progress::Accepted,
+            OperationStatus::Running => Progress::Running,
+            OperationStatus::Converged => Progress::Converged,
+            OperationStatus::Failed => Progress::Failed,
+        };
+        if !admit_observation(authenticated, expected, progress, last_sequence, report) {
+            bail!("runtime observation rejected");
+        }
+        let next = match report.progress {
+            Progress::Running => OperationStatus::Running,
+            Progress::Converged => OperationStatus::Converged,
+            Progress::Failed => OperationStatus::Failed,
+            _ => bail!("invalid runtime observation progress"),
+        };
+        let now = now_ms()?;
+        let failure_code = (next == OperationStatus::Failed).then_some("runtime_reported_failure");
+        tx.execute(
+            "INSERT INTO operation_observations(operation_id,last_sequence) VALUES(?1,?2)
+             ON CONFLICT(operation_id) DO UPDATE SET last_sequence=excluded.last_sequence",
+            params![operation_id.to_string(), report.sequence.to_be_bytes().as_slice()],
+        )?;
+        tx.execute(
+            "UPDATE operations SET status=?1,updated_at_unix_ms=?2,failure_code=?3
+             WHERE operation_id=?4",
+            params![next.as_str(), now as i64, failure_code, operation_id.to_string()],
+        )?;
+        insert_event(
+            &tx, Some(operation_id), &current.principal, "operation.reconcile",
+            &current.target, next.as_str(), failure_code, None, None,
+            "Authenticated runtime progress observation", now,
+        )?;
+        tx.commit()?;
+        let mut updated = current;
+        updated.status = next;
+        updated.updated_at_unix_ms = now;
+        updated.failure_code = failure_code.map(str::to_owned);
         Ok(updated)
     }
 
@@ -740,6 +830,52 @@ mod tests {
             safe_summary: "Set payments-workers desired replicas to 4".into(),
             correlation_id: Some("trace-test-1".into()),
         }
+    }
+
+    #[test]
+    fn reconciliation_is_atomic_across_audit_failure_and_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("operations.sqlite");
+        let identity = ReceiptIdentity {
+            process_id: Uuid::new_v4(),
+            process_generation: Uuid::new_v4(),
+            runtime_operation_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4(),
+        };
+        let mut command = intent(identity.idempotency_key);
+        command.target = format!(
+            "process:{}/process-generation:{}/group:payments",
+            identity.process_id, identity.process_generation
+        );
+        let id;
+        {
+            let ledger = OperationLedger::open(&path).unwrap();
+            id = ledger.record_intent(&command).unwrap().0.operation_id;
+            let running = Observation { identity, sequence: u64::MAX - 1, progress: Progress::Running };
+            assert!(ledger.reconcile_observation(id, true, running).is_err());
+            ledger.accept_runtime_operation(id, identity.runtime_operation_id, 1, "accepted").unwrap();
+            assert!(ledger.accept_runtime_operation(id, identity.runtime_operation_id, 2, "accepted").is_err());
+            assert!(ledger.reconcile_observation(id, false, running).is_err());
+            let mut foreign = running;
+            foreign.identity.process_generation = Uuid::new_v4();
+            assert!(ledger.reconcile_observation(id, true, foreign).is_err());
+            ledger.lock().unwrap().execute_batch(
+                "CREATE TRIGGER fail_reconciliation_audit BEFORE INSERT ON audit_events
+                 WHEN NEW.action='operation.reconcile' BEGIN SELECT RAISE(ABORT,'fault injection'); END;"
+            ).unwrap();
+            assert!(ledger.reconcile_observation(id, true, running).is_err());
+            assert_eq!(ledger.get_operation(id).unwrap().unwrap().status, OperationStatus::Accepted);
+            assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
+            ledger.lock().unwrap().execute_batch("DROP TRIGGER fail_reconciliation_audit").unwrap();
+            assert_eq!(ledger.reconcile_observation(id, true, running).unwrap().status, OperationStatus::Running);
+        }
+        let ledger = OperationLedger::open(&path).unwrap();
+        let stale = Observation { identity, sequence: u64::MAX - 1, progress: Progress::Converged };
+        assert!(ledger.reconcile_observation(id, true, stale).is_err());
+        let final_report = Observation { sequence: u64::MAX, ..stale };
+        assert_eq!(ledger.reconcile_observation(id, true, final_report).unwrap().status, OperationStatus::Converged);
+        assert!(ledger.reconcile_observation(id, true, final_report).is_err());
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 4);
     }
 
     #[test]
