@@ -2,7 +2,8 @@
 //! No valid-snapshot rollback or cloned-database resistance is claimed.
 //! Only authenticated, globally unique ballots may reach this layer.
 use crate::quorum_acceptor::{Accepted, Acceptor, Reject};
-use crate::phase_one::{Membership, Promise};
+use crate::phase_one::{Membership, Promise, SignedPromise};
+use ring::signature::Ed25519KeyPair;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{fs::OpenOptions, path::Path, time::Duration};
@@ -139,7 +140,16 @@ impl DurableAcceptor {
 
     /// The transport must authenticate the requesting proposer before entry.
     /// Return the committed prepare snapshot, never a pre-commit promise.
-    pub fn prepare(&mut self, domain: [u8; 16], roster: [u8; 32], ballot: u64) -> Result<std::result::Result<Promise, Reject>> {
+    pub fn prepare(&mut self, membership: &Membership, signer: &Ed25519KeyPair, domain: [u8;16], roster: [u8;32], ballot: u64) -> Result<std::result::Result<SignedPromise, Reject>> {
+        ensure!(membership.domain() == self.domain && membership.fingerprint() == self.roster, "signing membership mismatch");
+        ensure!(membership.matches_signer(&self.identity, signer), "signing key mismatch");
+        match self.prepare_committed(domain, roster, ballot)? {
+            Ok(reply) => Ok(Ok(membership.sign_committed(reply, signer).map_err(|e| anyhow::anyhow!("prepare signature rejected: {e:?}"))?)),
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    fn prepare_committed(&mut self, domain: [u8; 16], roster: [u8; 32], ballot: u64) -> Result<std::result::Result<Promise, Reject>> {
         self.check_scope(domain, roster, ballot)?;
         let committed = self.apply(|a| a.prepare(ballot))?;
         Ok(committed.map(|a| Promise {
@@ -185,7 +195,7 @@ impl DurableAcceptor {
 mod tests {
     use super::*;
 
-    fn membership() -> Membership { Membership::new([9; 16], &[[1; 16], [2; 16], [3; 16]]).unwrap() }
+    fn membership() -> Membership { crate::phase_one::test_membership([9;16], &[1,2,3]) }
     fn scope() -> [u8; 32] { membership().fingerprint() }
 
     #[cfg(unix)]
@@ -231,9 +241,9 @@ mod tests {
         a.accept([9;16], scope(), u64::MAX, [9; 32]).unwrap().unwrap();
         drop(a);
         let mut b = DurableAcceptor::open(&path, &membership(), [1; 16]).unwrap();
-        assert_eq!(b.prepare([9;16], scope(), 65537).unwrap(), Err(Reject::StaleBallot));
+        assert_eq!(b.prepare_committed([9;16], scope(), 65537).unwrap(), Err(Reject::StaleBallot));
         assert_eq!(b.accept([9;16], scope(), u64::MAX, [8; 32]).unwrap(), Err(Reject::ConflictingValue));
-        assert_eq!(b.prepare([9;16], scope(), u64::MAX).unwrap().unwrap().accepted.unwrap().value, [9; 32]);
+        assert_eq!(b.prepare_committed([9;16], scope(), u64::MAX).unwrap().unwrap().accepted.unwrap().value, [9; 32]);
     }
 
     #[test]
@@ -242,13 +252,16 @@ mod tests {
         std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("scope.sqlite");
         let m = membership();
-        let wrong = Membership::new([9;16], &[[1;16], [2;16], [4;16]]).unwrap();
+        let wrong = crate::phase_one::test_membership([9;16], &[1,2,4]);
         assert!(DurableAcceptor::provision(&path, &m, [4;16]).is_err());
         let mut a = DurableAcceptor::provision(&path, &m, [1;16]).unwrap();
-        assert!(a.prepare([9;16], wrong.fingerprint(), 65537).is_err());
-        assert!(a.prepare([8;16], scope(), 65537).is_err());
-        assert!(a.prepare([9;16], scope(), 1).is_err());
-        let p = a.prepare([9;16], scope(), 65537).unwrap().unwrap();
+        assert!(a.prepare_committed([9;16], wrong.fingerprint(), 65537).is_err());
+        assert!(a.prepare_committed([8;16], scope(), 65537).is_err());
+        assert!(a.prepare_committed([9;16], scope(), 1).is_err());
+        assert!(a.prepare(&m, &crate::phase_one::test_key(2), [9;16], scope(), 131073).is_err());
+        let signed = a.prepare(&m, &crate::phase_one::test_key(1), [9;16], scope(), 65537).unwrap().unwrap();
+        assert!(m.verify_promise(&signed));
+        let p = signed.promise;
         assert_eq!(p.member, [1;16]);
         assert_eq!(p.ballot, 65537);
         assert_eq!(p.accepted, None);
@@ -256,7 +269,7 @@ mod tests {
         drop(a);
         assert!(DurableAcceptor::open(&path, &wrong, [1;16]).is_err());
         let mut a = DurableAcceptor::open(&path, &m, [1;16]).unwrap();
-        let p = a.prepare([9;16], scope(), 131073).unwrap().unwrap();
+        let p = a.prepare_committed([9;16], scope(), 131073).unwrap().unwrap();
         assert_eq!(p.accepted.unwrap().value, [7;32]);
         assert_eq!(p.ballot, 131073);
     }
