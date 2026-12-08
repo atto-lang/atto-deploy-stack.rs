@@ -94,7 +94,7 @@ impl AdmittedStream {
         self.receive(membership, deadline).await.map_err(LimitedReceiveError::Stream)
     }
 
-    pub async fn receive(self, membership: &Membership, deadline: Duration) -> Result<(Self, Frame), StreamError> {
+    async fn receive(self, membership: &Membership, deadline: Duration) -> Result<(Self, Frame), StreamError> {
         let Self { stream, permit } = self;
         let (stream, frame) = quorum_stream::receive(stream, membership, deadline).await?;
         Ok((Self { stream, permit }, frame))
