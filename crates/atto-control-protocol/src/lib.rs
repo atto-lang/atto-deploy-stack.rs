@@ -587,7 +587,7 @@ pub mod canonical_memory {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
     pub enum MemoryMetric {
-        Unsupported,
+        Unsupported {},
         Supported { value: MetricBytes },
     }
 
@@ -596,7 +596,7 @@ pub mod canonical_memory {
         /// errors, not unsupported or fabricated zero values.
         pub fn from_observation(value: Option<u64>) -> Result<Self, &'static str> {
             match value {
-                None => Ok(Self::Unsupported),
+                None => Ok(Self::Unsupported {}),
                 Some(value) => Ok(Self::Supported {
                     value: MetricBytes::try_from(value)?,
                 }),
