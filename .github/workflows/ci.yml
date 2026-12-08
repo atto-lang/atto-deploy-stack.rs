@@ -47,6 +47,10 @@ jobs:
       - run: python3 formal/verify_runtime_dedup.py
       - run: python3 formal/verify_slot_reconcile.py
       - run: node formal/verify_multislot_capacity.mjs
+      - run: node formal/ownership_epoch_v7.mjs
+      - run: node formal/quorum_authority_v8.mjs
+      - run: node formal/durable_quorum_v9.mjs
+      - run: python3 formal/durable_quorum_v9_reference.py
       - run: python3 formal/verify_capacity_sqlite.py
       - run: node formal/verify_multiprovider_fence.mjs
       - run: python3 formal/verify_multiprovider_sqlite.py
