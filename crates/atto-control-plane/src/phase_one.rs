@@ -56,6 +56,10 @@ impl Membership {
         self.domain
     }
 
+    pub fn contains(&self, member: &Member) -> bool {
+        self.members.contains(member)
+    }
+
     /// Canonical roster commitment, independent of enrollment order.
     /// Provisioning must distribute the same domain and roster to every node.
     pub fn fingerprint(&self) -> [u8; 32] {
