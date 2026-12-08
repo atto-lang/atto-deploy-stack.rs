@@ -6,6 +6,9 @@ on:
       - 'crates/atto-control-plane/src/ballot_allocator.rs'
       - 'crates/atto-control-plane/src/phase_one.rs'
       - 'crates/atto-control-plane/src/quorum_wire.rs'
+      - 'crates/atto-control-plane/src/quorum_stream.rs'
+      - 'formal/*stream*v26*'
+      - 'Cargo.toml'
       - 'formal/*wire*v25*'
       - 'formal/verify_phase_two_v24.py'
       - 'formal/verify_decision_v24.mjs'
@@ -42,6 +45,8 @@ jobs:
       - run: node formal/verify_prepare_admission_v23.mjs
       - run: node formal/verify_decision_v24.mjs
       - run: node formal/verify_quorum_wire_v25.mjs
+      - run: node formal/verify_stream_admission_v26.mjs
+      - run: '"$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_quorum_stream_v26.py'
       - name: Compile and execute standalone wire Wasm reference
         run: |
           clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export=input -Wl,--export=decode -Wl,--export-memory -o "$RUNNER_TEMP/quorum-wire-v25.wasm" formal/quorum_wire_v25.c
@@ -56,3 +61,4 @@ jobs:
       - run: cargo test -p atto-control-plane --lib ballot_allocator -- --nocapture
       - run: cargo test -p atto-control-plane --lib phase_one -- --nocapture
       - run: cargo test -p atto-control-plane --lib quorum_wire -- --nocapture
+      - run: cargo test -p atto-control-plane --lib quorum_stream -- --nocapture
