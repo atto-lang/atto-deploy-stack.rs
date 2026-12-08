@@ -2,13 +2,12 @@
 //! proposer IDs must be assigned by an external authority and never reused
 //! within a single-slot acceptor domain. Restoring an old store is NOT safe.
 //! Phase 1 may use an allocated ballot. Phase 2 MUST use a successfully bound
-//! proposal only. The verifier supplied to bind_from_quorum is a trusted
-//! transport boundary, not a built-in cryptographic authenticator.
+//! proposal only. Phase-one responses must carry enrolled Ed25519 signatures.
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{path::Path, time::Duration};
 use crate::durable_acceptor::{create_private_file, private_path};
-use crate::phase_one::{Membership, Promise};
+use crate::phase_one::{Membership, SignedPromise};
 
 /// Smallest ballot with this proposer suffix strictly greater than both inputs.
 /// Zero is the unallocated sentinel. A nonzero ballot has a nonzero round.
@@ -123,13 +122,12 @@ impl BallotAllocator {
         membership: &Membership,
         ballot: u64,
         fresh: [u8; 32],
-        replies: &[Promise],
-        mut verify: impl FnMut(&Promise, &[u8]) -> bool,
+        replies: &[SignedPromise],
     ) -> Result<BoundProposal> {
         ensure!(membership.domain() == self.domain, "quorum domain mismatch");
         ensure!(membership.fingerprint() == self.roster, "quorum membership mismatch");
         let value = membership
-            .select(ballot, fresh, replies, |reply| verify(reply, &membership.promise_transcript(reply)))
+            .select(ballot, fresh, replies)
             .map_err(|e| anyhow::anyhow!("phase-one rejection: {e:?}"))?;
         self.bind(ballot, value)
     }
@@ -173,7 +171,7 @@ mod tests {
     use super::*;
 
     fn roster(domain: [u8; 16]) -> Membership {
-        Membership::new(domain, &[[1; 16], [2; 16], [3; 16]]).unwrap()
+        crate::phase_one::test_membership(domain, &[1,2,3])
     }
 
     #[test]
@@ -217,7 +215,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn quorum_binding_selects_prior_value_and_rejects_failed_verification() {
-        use crate::{phase_one::{Membership, Promise}, quorum_acceptor::Accepted};
+        use crate::{phase_one::{Promise, test_key, test_membership}, quorum_acceptor::Accepted};
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("quorum.sqlite");
@@ -229,16 +227,19 @@ mod tests {
             Promise { domain, member: [1;16], ballot, accepted: Some(Accepted { ballot: 65543, value: [8;32] }) },
             Promise { domain, member: [2;16], ballot, accepted: None },
         ];
-        assert!(store.bind_from_quorum(&membership, ballot, [9;32], &replies, |_, _| false).is_err());
-        let committed = store.bind_from_quorum(&membership, ballot, [9;32], &replies, |_, _| true).unwrap();
+        let replies = [membership.sign_committed(replies[0], &test_key(1)).unwrap(), membership.sign_committed(replies[1], &test_key(2)).unwrap()];
+        let mut bad = replies;
+        bad[1].signature[0] ^= 1;
+        assert!(store.bind_from_quorum(&membership, ballot, [9;32], &bad).is_err());
+        let committed = store.bind_from_quorum(&membership, ballot, [9;32], &replies).unwrap();
         assert_eq!(committed.value(), [8;32]);
         assert_eq!(committed.roster(), membership.fingerprint());
-        let other = Membership::new(domain, &[[1;16], [2;16], [4;16]]).unwrap();
-        assert!(store.bind_from_quorum(&other, ballot, [9;32], &replies, |_, _| true).is_err());
+        let other = test_membership(domain, &[1,2,4]);
+        assert!(store.bind_from_quorum(&other, ballot, [9;32], &replies).is_err());
         assert!(BallotAllocator::open(&path, &other, 7).is_err());
-        let reordered = Membership::new(domain, &[[3;16], [1;16], [2;16]]).unwrap();
+        let reordered = test_membership(domain, &[3,1,2]);
         assert!(BallotAllocator::open(&path, &reordered, 7).is_ok());
-        assert!(store.bind_from_quorum(&membership, ballot, [9;32], &replies[..1], |_, _| true).is_err());
+        assert!(store.bind_from_quorum(&membership, ballot, [9;32], &replies[..1]).is_err());
     }
 
     #[cfg(unix)]
