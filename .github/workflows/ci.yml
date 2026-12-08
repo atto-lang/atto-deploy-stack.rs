@@ -47,6 +47,7 @@ jobs:
           python3 formal/verify_desired_capacity_sqlite.py
           python3 -O formal/verify_desired_capacity_sqlite.py
           node formal/verify_desired_capacity.mjs
+          node formal/verify_first_dispatch.mjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

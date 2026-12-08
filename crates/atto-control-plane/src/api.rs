@@ -199,6 +199,22 @@ fn accepted_from_record(record: &OperationRecord) -> Result<Option<OperationAcce
     }))
 }
 
+// A committed intent is the only dispatch admission. Pending duplicates are
+// ambiguous (including a crash before send); do not automatically resend until
+// runtime-side durable deduplication and recovery are qualified.
+fn replay_mutation(record: &OperationRecord) -> Result<OperationAccepted, ApiError> {
+    if let Some(mut accepted) = accepted_from_record(record)? {
+        accepted.message = "Historical runtime acceptance; inspect operation for current status".into();
+        return Ok(accepted);
+    }
+    Err(ApiError::new(
+        StatusCode::CONFLICT,
+        "operation_recovery_required",
+        "Existing command cannot be dispatched again; inspect its durable record",
+        false,
+    ))
+}
+
 async fn record_runtime_acceptance(
     state: &AppState,
     operation_id: Uuid,
@@ -534,17 +550,7 @@ async fn scale_group(
     )
     .await?;
     if duplicate {
-        if let Some(accepted) = accepted_from_record(&operation)? {
-            return Ok(Json(accepted));
-        }
-        if operation.status == OperationStatus::Failed {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "operation_already_failed",
-                "operation already failed; use a new idempotency key for a new attempt",
-                false,
-            ));
-        }
+        return replay_mutation(&operation).map(Json);
     }
     match state.runtime.scale_group(&process, &group, &request).await {
         Ok(accepted) => {
@@ -564,7 +570,7 @@ async fn scale_group(
                 record_dispatch_unknown(
                     &state,
                     operation.operation_id,
-                    "Runtime outcome is unknown; retry with the same idempotency key",
+                    "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
                 )
                 .await?;
             }
@@ -620,17 +626,7 @@ async fn deploy(
     )
     .await?;
     if duplicate {
-        if let Some(accepted) = accepted_from_record(&operation)? {
-            return Ok(Json(accepted));
-        }
-        if operation.status == OperationStatus::Failed {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "operation_already_failed",
-                "operation already failed; use a new idempotency key for a new attempt",
-                false,
-            ));
-        }
+        return replay_mutation(&operation).map(Json);
     }
     match state.runtime.deploy(&process, &request).await {
         Ok(accepted) => {
@@ -650,7 +646,7 @@ async fn deploy(
                 record_dispatch_unknown(
                     &state,
                     operation.operation_id,
-                    "Runtime outcome is unknown; retry with the same idempotency key",
+                    "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
                 )
                 .await?;
             }
@@ -698,17 +694,7 @@ async fn restart_actor(
     )
     .await?;
     if duplicate {
-        if let Some(accepted) = accepted_from_record(&operation)? {
-            return Ok(Json(accepted));
-        }
-        if operation.status == OperationStatus::Failed {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "operation_already_failed",
-                "operation already failed; use a new idempotency key for a new attempt",
-                false,
-            ));
-        }
+        return replay_mutation(&operation).map(Json);
     }
     match state
         .runtime
@@ -732,7 +718,7 @@ async fn restart_actor(
                 record_dispatch_unknown(
                     &state,
                     operation.operation_id,
-                    "Runtime outcome is unknown; retry with the same idempotency key",
+                    "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
                 )
                 .await?;
             }
@@ -1001,6 +987,41 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_scale_duplicate_does_not_reach_runtime() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let process = Uuid::new_v4();
+        let boot = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        let request = ScaleGroupRequest {
+            api_version: API_VERSION, desired_replicas: 2, expected_generation: 1,
+            expected_process_generation: boot, idempotency_key: key,
+        };
+        let mut registry = crate::runtime::RuntimeRegistry::default();
+        registry.insert(RuntimeTarget::new(process, url::Url::parse("http://127.0.0.1:1/").unwrap(),
+            "fixture-runtime-token".to_owned())).unwrap();
+        let ledger = crate::ledger::OperationLedger::open_in_memory().unwrap();
+        let (record, _) = ledger.record_intent(&OperationIntent {
+            idempotency_key: key, kind: "scale_group".into(),
+            target: format!("process:{process}/process-generation:{boot}/group:workers"),
+            principal: "shared-token:local-operator".into(),
+            request_fingerprint: command_fingerprint(&request).unwrap(),
+            safe_summary: "fixture".into(), correlation_id: None,
+        }).unwrap();
+        let state = AppState::new(registry,
+            crate::runtime::HttpRuntimeClient::new(std::time::Duration::from_secs(1)).unwrap(), ledger);
+        let response = router(state.clone(), std::sync::Arc::from("fixture-token"))
+            .oneshot(Request::builder().method("POST")
+                .uri(format!("/api/v2/processes/{process}/groups/workers/scale"))
+                .header("authorization", "Bearer fixture-token")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&request).unwrap())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(state.ledger.get_operation(record.operation_id).unwrap().unwrap().status, OperationStatus::Pending);
+        assert_eq!(state.ledger.list_audit(None, 10).unwrap().events.len(), 1);
+    }
 
     #[tokio::test]
     async fn desired_scale_api_requires_auth_and_cas_and_refuses_caller_snapshots() {
