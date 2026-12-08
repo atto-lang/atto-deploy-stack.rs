@@ -56,6 +56,10 @@ jobs:
           node formal/verify_quorum_width.mjs /tmp/quorum-width.wasm
       - run: node formal/durable_quorum_v9.mjs
       - run: python3 formal/durable_quorum_v9_reference.py
+      - run: node formal/verify_async_quorum_durable.mjs
+      - run: python3 formal/durable_ballot_v10_reference.py
+      - run: node formal/immutable_proposal_v11.mjs
+      - run: python3 formal/immutable_proposal_v11_reference.py
       - run: python3 formal/verify_capacity_sqlite.py
       - run: node formal/verify_multiprovider_fence.mjs
       - run: python3 formal/verify_multiprovider_sqlite.py
