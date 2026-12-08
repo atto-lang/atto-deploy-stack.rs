@@ -76,6 +76,7 @@ jobs:
           node formal/verify_membership_wasm.mjs /tmp/membership.wasm /tmp/membership.jsonl
           python3 formal/durable_quorum_v9_reference.py
           node formal/durable_quorum_v9.mjs
+          node formal/verify_async_quorum.mjs
           node formal/ownership_epoch_v7.mjs
           node formal/ownership_epoch_v7_reference.mjs
           node formal/quorum_authority_v8.mjs
