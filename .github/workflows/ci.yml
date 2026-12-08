@@ -61,6 +61,7 @@ jobs:
       - run: node formal/immutable_proposal_v11.mjs
       - run: node formal/verify_bound_quorum_composition.mjs
       - run: node formal/verify_phase_one_v19.mjs
+      - run: node formal/verify_membership_commitment_v20.mjs
       - run: python3 formal/immutable_proposal_v11_reference.py
       - run: python3 formal/verify_capacity_sqlite.py
       - run: node formal/verify_multiprovider_fence.mjs
