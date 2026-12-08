@@ -171,6 +171,10 @@ impl OperationLedger {
         if observed.desired_replicas == row.replicas {
             return Ok(Decision::ObserveOnly);
         }
+        ensure!(
+            observed.generation < u64::MAX,
+            "group generation exhausted"
+        );
         let ticket = Reservation {
             revision: row.revision,
             request: ScaleGroupRequest {
@@ -236,6 +240,9 @@ impl OperationLedger {
         ensure!(
             record.status == OperationStatus::Converged
                 && record.runtime_operation_id.is_some_and(|id| !id.is_nil())
+                && record.runtime_accepted_at_unix_ms.is_some_and(|accepted| {
+                    accepted > 0 && snapshot.sampled_at_unix_ms >= accepted
+                })
                 && record.kind == "scale_group"
                 && record.target == target
                 && record.request_fingerprint == fingerprint,
@@ -350,6 +357,19 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_group_generation_cannot_reserve_a_mutation() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        let mut observed = snapshot(process, Uuid::new_v4());
+        observed.groups[0].generation = u64::MAX;
+        ledger.set_desired_scale(process, "workers", 0, 2).unwrap();
+        assert!(ledger.reserve_desired_scale(process, "workers", &observed).is_err());
+        assert!(
+            ledger.desired_scale(process, "workers").unwrap().unwrap().pending.is_none()
+        );
+    }
+
+    #[test]
     fn settlement_preserves_newer_desired_revision() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let process = Uuid::new_v4();
@@ -379,7 +399,7 @@ mod tests {
             })
             .unwrap();
         ledger
-            .accept_runtime_operation(record.operation_id, Uuid::new_v4(), 1, "accepted")
+            .accept_runtime_operation(record.operation_id, Uuid::new_v4(), 2, "accepted")
             .unwrap();
         observed.groups[0].desired_replicas = 2;
         observed.groups[0].ready_replicas = 2;
@@ -398,6 +418,13 @@ mod tests {
                 "fixture convergence",
             )
             .unwrap();
+        // A snapshot predating the runtime acceptance is not convergence evidence.
+        assert!(
+            ledger
+                .settle_desired_scale(process, "workers", key, &observed)
+                .is_err()
+        );
+        observed.sampled_at_unix_ms = 2;
         ledger
             .settle_desired_scale(process, "workers", key, &observed)
             .unwrap();
