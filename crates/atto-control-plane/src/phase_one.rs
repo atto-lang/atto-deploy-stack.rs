@@ -39,6 +39,25 @@ pub struct SignedPrepare {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignedAccept {
+    pub domain: [u8; 16],
+    pub roster: [u8; 32],
+    pub ballot: u64,
+    pub value: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignedReceipt {
+    pub domain: [u8; 16],
+    pub roster: [u8; 32],
+    pub member: Member,
+    pub ballot: u64,
+    pub value: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuorumReject {
     InvalidMembership,
     InvalidBallot,
@@ -141,6 +160,74 @@ impl Membership {
             && self.proposers.get(&(request.ballot as u16)).is_some_and(|key| {
                 UnparsedPublicKey::new(&ED25519, key)
                     .verify(&self.prepare_request_transcript(request), &request.signature).is_ok()
+            })
+    }
+
+    fn accept_transcript(request: &SignedAccept) -> Vec<u8> {
+        let mut bytes = b"atto.quorum.accept-request.v1\0".to_vec();
+        bytes.extend_from_slice(&request.roster);
+        bytes.extend_from_slice(&request.domain);
+        bytes.extend_from_slice(&request.ballot.to_be_bytes());
+        bytes.extend_from_slice(&request.value);
+        bytes
+    }
+
+    /// Only a durable, immutable bound proposal is eligible for signing.
+    pub fn sign_accept(&self, proposal: &crate::ballot_allocator::BoundProposal, key: &Ed25519KeyPair) -> Result<SignedAccept, QuorumReject> {
+        if proposal.domain() != self.domain || proposal.roster() != self.fingerprint()
+            || proposal.ballot() >> 16 == 0 || !self.matches_proposer(proposal.ballot() as u16, key)
+        {
+            return Err(QuorumReject::Unauthenticated);
+        }
+        let mut request = SignedAccept {
+            domain: self.domain, roster: self.fingerprint(), ballot: proposal.ballot(),
+            value: proposal.value(), signature: [0;64],
+        };
+        let signature = key.sign(&Self::accept_transcript(&request));
+        request.signature.copy_from_slice(signature.as_ref());
+        Ok(request)
+    }
+
+    pub fn verify_accept(&self, request: &SignedAccept) -> bool {
+        request.domain == self.domain && request.roster == self.fingerprint()
+            && request.ballot >> 16 != 0
+            && self.proposers.get(&(request.ballot as u16)).is_some_and(|key| {
+                UnparsedPublicKey::new(&ED25519, key)
+                    .verify(&Self::accept_transcript(request), &request.signature).is_ok()
+            })
+    }
+
+    fn receipt_transcript(receipt: &SignedReceipt) -> Vec<u8> {
+        let mut bytes = b"atto.quorum.accept-receipt.v1\0".to_vec();
+        bytes.extend_from_slice(&receipt.roster);
+        bytes.extend_from_slice(&receipt.domain);
+        bytes.extend_from_slice(&receipt.member);
+        bytes.extend_from_slice(&receipt.ballot.to_be_bytes());
+        bytes.extend_from_slice(&receipt.value);
+        bytes
+    }
+
+    pub(crate) fn sign_receipt(&self, member: Member, accepted: Accepted, key: &Ed25519KeyPair) -> Result<SignedReceipt, QuorumReject> {
+        if !self.matches_signer(&member, key) || accepted.ballot >> 16 == 0
+            || !self.contains_proposer(accepted.ballot as u16)
+        {
+            return Err(QuorumReject::Unauthenticated);
+        }
+        let mut receipt = SignedReceipt {
+            domain: self.domain, roster: self.fingerprint(), member,
+            ballot: accepted.ballot, value: accepted.value, signature: [0;64],
+        };
+        let signature = key.sign(&Self::receipt_transcript(&receipt));
+        receipt.signature.copy_from_slice(signature.as_ref());
+        Ok(receipt)
+    }
+
+    pub fn verify_receipt(&self, receipt: &SignedReceipt) -> bool {
+        receipt.domain == self.domain && receipt.roster == self.fingerprint()
+            && receipt.ballot >> 16 != 0 && self.contains_proposer(receipt.ballot as u16)
+            && self.members.get(&receipt.member).is_some_and(|key| {
+                UnparsedPublicKey::new(&ED25519, key)
+                    .verify(&Self::receipt_transcript(receipt), &receipt.signature).is_ok()
             })
     }
 
