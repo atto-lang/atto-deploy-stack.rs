@@ -33,8 +33,15 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Record resolved native toolchain and dependency lock
+        run: |
+          set -euo pipefail
+          rustc --version --verbose
+          cargo --version
+          cargo generate-lockfile
+          sha256sum Cargo.lock
       - name: Native workspace compile and tests (first material gate)
-        run: cargo test --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets
       - run: node formal/verify_operator_auth_admission.mjs
       - run: node formal/verify_runtime_registry_admission.mjs
       - run: node formal/verify_runtime_rejection_policy.mjs
@@ -115,4 +122,4 @@ jobs:
       - name: Prove refill-expiry arithmetic and detect rounding defects
         run: python3 formal/verify_rate_deadline_v30.py
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
