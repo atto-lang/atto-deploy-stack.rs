@@ -63,6 +63,9 @@ jobs:
           node formal/verify_actor_query_admission.mjs
           node formal/verify_receipt_required_transitions.mjs
           node formal/verify_mutation_slot_ownership.mjs
+          python3 formal/verify_runtime_dedup.py
+          clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=admit -O2 formal/runtime_dedup_admission.c -o /tmp/runtime-dedup.wasm
+          node formal/verify_runtime_dedup_wasm.mjs /tmp/runtime-dedup.wasm
           node formal/verify_atomic_ownership_batch.mjs
           python3 formal/verify_desired_capacity.py
           python3 formal/verify_scale_crash.py

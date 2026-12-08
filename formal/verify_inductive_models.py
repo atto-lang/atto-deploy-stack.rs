@@ -9,6 +9,7 @@ MODELS = {
     'ReservationIntent.smt2': ['unsat'] * 7 + ['sat'] * 3,
     'ReceiptRequiredTransitions.smt2': ['unsat'] * 6 + ['sat'] * 3,
     'ReceiptBoundProgress.smt2': ['unsat'] * 8 + ['sat'] * 5,
+    'RuntimeDedup.smt2': ['unsat'] * 8 + ['sat'] * 3,
 }
 
 
