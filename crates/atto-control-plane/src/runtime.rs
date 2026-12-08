@@ -143,11 +143,14 @@ async fn decode_response<T: serde::de::DeserializeOwned>(
 ) -> anyhow::Result<T> {
     let status = response.status();
     if !status.is_success() {
-        let error = response.json::<RuntimeError>().await.unwrap_or_else(|_| RuntimeError {
-            code: "invalid_runtime_error".to_owned(),
-            message: format!("runtime returned HTTP {status} without a valid error body"),
-            retryable: status.is_server_error(),
-        });
+        let error = response
+            .json::<RuntimeError>()
+            .await
+            .unwrap_or_else(|_| RuntimeError {
+                code: "invalid_runtime_error".to_owned(),
+                message: format!("runtime returned HTTP {status} without a valid error body"),
+                retryable: status.is_server_error(),
+            });
         return Err(anyhow::Error::new(RuntimeHttpError {
             status: status.as_u16(),
             code: error.code,

@@ -20,7 +20,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(registry: RuntimeRegistry, runtime: HttpRuntimeClient, ledger: OperationLedger) -> Self {
+    pub fn new(
+        registry: RuntimeRegistry,
+        runtime: HttpRuntimeClient,
+        ledger: OperationLedger,
+    ) -> Self {
         Self {
             registry: Arc::new(registry),
             runtime: Arc::new(runtime),
