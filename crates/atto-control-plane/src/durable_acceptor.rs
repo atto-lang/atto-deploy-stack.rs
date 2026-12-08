@@ -9,7 +9,7 @@ use std::{fs::OpenOptions, path::Path, time::Duration};
 // Requires a trusted owner-only directory. This does not defeat a malicious
 // same-UID process or an administrator replacing the directory/ancestor.
 #[cfg(unix)]
-fn private_path(path: &Path, require_file: bool) -> Result<()> {
+pub(crate) fn private_path(path: &Path, require_file: bool) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let parent = path.parent().context("acceptor directory required")?;
     let dir = std::fs::symlink_metadata(parent)?;
@@ -29,14 +29,37 @@ fn private_path(path: &Path, require_file: bool) -> Result<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
-        check(Path::new(&sidecar), false)?;
+        let sidecar = Path::new(&sidecar);
+        if require_file {
+            check(sidecar, false)?;
+        } else {
+            match std::fs::symlink_metadata(sidecar) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(e) => return Err(e.into()),
+                Ok(_) => anyhow::bail!("existing sidecar blocks provisioning"),
+            }
+        }
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn private_path(_path: &Path, _require_file: bool) -> Result<()> {
+pub(crate) fn private_path(_path: &Path, _require_file: bool) -> Result<()> {
     anyhow::bail!("owner-only acceptor storage policy requires Unix")
+}
+
+/// Exclusive initial creation. Reject orphan sidecars instead of reusing them.
+pub(crate) fn create_private_file(path: &Path) -> Result<()> {
+    private_path(path, false)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)?;
+    Ok(())
 }
 
 pub struct DurableAcceptor {
@@ -48,15 +71,7 @@ impl DurableAcceptor {
     /// Explicit provisioning only. Existing paths are never reinitialized.
     pub fn provision(path: &Path, identity: [u8; 16]) -> Result<Self> {
         ensure!(identity != [0; 16], "nil acceptor identity");
-        private_path(path, false)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        options.open(path)?;
+        create_private_file(path)?;
         let mut store = Self::connect(path, identity)?;
         let tx = store.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("quorum_schema.sql"))?;
@@ -140,7 +155,7 @@ impl DurableAcceptor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -149,8 +164,14 @@ mod tests {
     fn unsafe_paths_fail_closed() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("acceptor.sqlite");
+        let orphan = dir.path().join("acceptor.sqlite-wal");
+        std::fs::write(&orphan, b"old journal").unwrap();
+        assert!(DurableAcceptor::provision(&path, [1; 16]).is_err());
+        assert!(!path.exists());
+        std::fs::remove_file(orphan).unwrap();
         let a = DurableAcceptor::provision(&path, [1; 16]).unwrap();
         drop(a);
         let alias = dir.path().join("alias.sqlite");
@@ -176,6 +197,7 @@ mod tests {
     #[test]
     fn recovery_preserves_full_width_promise_and_value() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("acceptor.sqlite");
         let mut a = DurableAcceptor::provision(&path, [1; 16]).unwrap();
         a.accept(u64::MAX, [9; 32]).unwrap().unwrap();
@@ -189,6 +211,7 @@ mod tests {
     #[test]
     fn missing_identity_and_existing_provision_fail_closed() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("acceptor.sqlite");
         assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
         assert!(!path.exists());
@@ -205,6 +228,7 @@ mod tests {
     #[test]
     fn independent_connections_cannot_accept_conflicting_same_ballot() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("acceptor.sqlite");
         let mut a = DurableAcceptor::provision(&path, [1; 16]).unwrap();
         let mut b = DurableAcceptor::open(&path, [1; 16]).unwrap();
