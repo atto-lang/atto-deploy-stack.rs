@@ -669,7 +669,10 @@ pub mod canonical_memory {
             let one = MemoryMetric::from_observation(Some(1)).unwrap();
             let missing = MemoryMetric::from_observation(None).unwrap();
             assert_eq!(checked_attributed_total(true, &[]), None);
-            assert_eq!(checked_attributed_total(false, &[(PrivateHeap, zero)]), None);
+            assert_eq!(
+                checked_attributed_total(false, &[(PrivateHeap, zero)]),
+                None
+            );
             assert_eq!(
                 checked_attributed_total(true, &[(PrivateHeap, zero)]).map(MetricBytes::get),
                 Some(0)
@@ -682,10 +685,7 @@ pub mod canonical_memory {
                 checked_attributed_total(true, &[(PrivateHeap, max), (SharedMailbox, one)]),
                 None
             );
-            assert_eq!(
-                checked_attributed_total(true, &[(Native, missing)]),
-                None
-            );
+            assert_eq!(checked_attributed_total(true, &[(Native, missing)]), None);
             assert_eq!(
                 checked_attributed_total(true, &[(PrivateHeap, max), (SharedMailbox, zero)])
                     .map(MetricBytes::get),
@@ -697,11 +697,21 @@ pub mod canonical_memory {
         fn aggregate_matches_wide_integer_reference() {
             use AttributionCategory::*;
             let categories = [
-                PrivateHeap, PrivateShard, SharedShard, SharedMailbox, Output, Native, Stack,
+                PrivateHeap,
+                PrivateShard,
+                SharedShard,
+                SharedMailbox,
+                Output,
+                Native,
+                Stack,
                 ActorUnattributed,
             ];
             let values = [
-                None, Some(0), Some(1), Some(2), Some(MetricBytes::MAX - 1),
+                None,
+                Some(0),
+                Some(1),
+                Some(2),
+                Some(MetricBytes::MAX - 1),
                 Some(MetricBytes::MAX),
             ];
             let mut cases = 0;
@@ -721,7 +731,8 @@ pub mod canonical_memory {
                                             (Some(x), Some(y), Some(z))
                                                 if disjoint && a != b && a != c && b != c =>
                                             {
-                                                let sum = u128::from(x) + u128::from(y) + u128::from(z);
+                                                let sum =
+                                                    u128::from(x) + u128::from(y) + u128::from(z);
                                                 (sum <= u128::from(MetricBytes::MAX))
                                                     .then_some(sum as u64)
                                             }
