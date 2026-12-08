@@ -2,8 +2,14 @@
 
 pub mod api;
 pub mod auth;
+pub mod ballot_allocator;
 pub mod config;
+pub mod durable_acceptor;
 pub mod ledger;
+pub mod phase_one;
+pub mod quorum_acceptor;
+pub mod signed_acceptor;
+pub mod signed_decision;
 pub mod runtime;
 pub mod ui;
 
@@ -17,6 +23,7 @@ pub struct AppState {
     pub registry: Arc<RuntimeRegistry>,
     pub runtime: Arc<HttpRuntimeClient>,
     pub ledger: Arc<OperationLedger>,
+    pub(crate) reconciliation_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -29,6 +36,7 @@ impl AppState {
             registry: Arc::new(registry),
             runtime: Arc::new(runtime),
             ledger: Arc::new(ledger),
+            reconciliation_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         }
     }
 }

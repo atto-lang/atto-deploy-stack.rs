@@ -20,7 +20,12 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+#[path = "desired_scale.rs"]
+pub mod desired_scale;
+
+const SCHEMA_VERSION: i64 = 4;
+
+use atto_control_protocol::reconciliation::{Observation, Progress, ReceiptIdentity, admit_observation};
 const MAX_SUMMARY_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,18 +60,6 @@ impl OperationStatus {
         }
     }
 
-    fn allows(&self, next: &Self) -> bool {
-        matches!(
-            (self, next),
-            (Self::Pending, Self::Accepted)
-                | (Self::Pending, Self::Failed)
-                | (Self::Accepted, Self::Running)
-                | (Self::Accepted, Self::Converged)
-                | (Self::Accepted, Self::Failed)
-                | (Self::Running, Self::Converged)
-                | (Self::Running, Self::Failed)
-        )
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,6 +77,51 @@ pub struct OperationRecord {
     pub runtime_operation_id: Option<Uuid>,
     pub runtime_accepted_at_unix_ms: Option<u64>,
     pub runtime_message: Option<String>,
+}
+
+impl OperationRecord {
+    pub fn recovery_identity(&self) -> anyhow::Result<atto_control_protocol::reconciliation::RecoveryIdentity> {
+        let mut segments = self.target.split('/');
+        let process = segments.next().and_then(|p| p.strip_prefix("process:"))
+            .context("missing durable process identity")?;
+        let boot = segments.next().and_then(|p| p.strip_prefix("process-generation:"))
+            .context("missing durable process generation")?;
+        let identity = atto_control_protocol::reconciliation::RecoveryIdentity {
+            process_id: Uuid::parse_str(process)?,
+            process_generation: Uuid::parse_str(boot)?,
+            idempotency_key: self.idempotency_key,
+            kind: self.kind.clone(),
+            target: self.target.clone(),
+            request_fingerprint: self.request_fingerprint.clone(),
+        };
+        anyhow::ensure!(identity.valid(), "invalid durable command identity");
+        Ok(identity)
+    }
+
+    /// Recover the authoritative receipt identity from durable v2 fields.
+    pub fn receipt_identity(&self) -> anyhow::Result<ReceiptIdentity> {
+        anyhow::ensure!(self.runtime_accepted_at_unix_ms.is_some_and(|at| at > 0 && at <= i64::MAX as u64), "invalid durable receipt timestamp");
+        // The v2 API records canonical UUIDs in the durable target before dispatch.
+        let mut segments = self.target.split('/');
+        let process_id = segments
+            .next()
+            .and_then(|part| part.strip_prefix("process:"))
+            .ok_or_else(|| anyhow!("missing durable process identity"))?;
+        let process_generation = segments
+            .next()
+            .and_then(|part| part.strip_prefix("process-generation:"))
+            .ok_or_else(|| anyhow!("missing durable process generation"))?;
+        let expected = ReceiptIdentity {
+            process_id: Uuid::parse_str(process_id)?,
+            process_generation: Uuid::parse_str(process_generation)?,
+            runtime_operation_id: self.runtime_operation_id
+                .ok_or_else(|| anyhow!("missing durable runtime receipt"))?,
+            idempotency_key: self.idempotency_key,
+        };
+        anyhow::ensure!(!expected.process_id.is_nil() && !expected.process_generation.is_nil()
+            && !expected.runtime_operation_id.is_nil() && !expected.idempotency_key.is_nil(), "invalid durable receipt identity");
+        Ok(expected)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +240,10 @@ impl OperationLedger {
                 correlation_id TEXT,
                 safe_summary TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS operation_observations (
+                operation_id TEXT PRIMARY KEY REFERENCES operations(operation_id),
+                last_sequence BLOB NOT NULL CHECK(typeof(last_sequence)='blob' AND length(last_sequence)=8)
+            );
             CREATE INDEX IF NOT EXISTS audit_events_time_idx
                 ON audit_events(occurred_at_unix_ms DESC, sequence DESC);
             CREATE INDEX IF NOT EXISTS audit_events_operation_idx
@@ -243,6 +285,7 @@ impl OperationLedger {
                 )?;
             }
         }
+        desired_scale::initialize(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
@@ -261,6 +304,20 @@ impl OperationLedger {
         &self,
         intent: &OperationIntent,
     ) -> anyhow::Result<(OperationRecord, bool)> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::record_intent_in_transaction(&tx, intent)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn record_intent_in_transaction(
+        tx: &Transaction<'_>,
+        intent: &OperationIntent,
+    ) -> anyhow::Result<(OperationRecord, bool)> {
+        if intent.idempotency_key.is_nil() {
+            bail!("idempotency key must not be nil");
+        }
         validate_field("kind", &intent.kind, 128)?;
         validate_field("target", &intent.target, 512)?;
         validate_field("principal", &intent.principal, 256)?;
@@ -270,8 +327,6 @@ impl OperationLedger {
             validate_field("correlation ID", value, 128)?;
         }
 
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<OperationRecord> = tx
             .query_row(
                 "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
@@ -291,7 +346,6 @@ impl OperationLedger {
             {
                 bail!("idempotency key was already used for a different command");
             }
-            tx.commit()?;
             return Ok((record, true));
         }
 
@@ -313,7 +367,7 @@ impl OperationLedger {
             ],
         )?;
         insert_event(
-            &tx,
+            tx,
             Some(operation_id),
             &intent.principal,
             "operation.intent",
@@ -325,7 +379,6 @@ impl OperationLedger {
             &intent.safe_summary,
             now,
         )?;
-        tx.commit()?;
 
         Ok((
             OperationRecord {
@@ -345,64 +398,6 @@ impl OperationLedger {
             },
             false,
         ))
-    }
-
-    /// Records a legal state transition and its audit event in one transaction.
-    pub fn transition(
-        &self,
-        operation_id: Uuid,
-        next: OperationStatus,
-        decision: &str,
-        reason_code: Option<&str>,
-        safe_summary: &str,
-    ) -> anyhow::Result<OperationRecord> {
-        validate_field("decision", decision, 64)?;
-        if let Some(code) = reason_code {
-            validate_field("reason code", code, 128)?;
-        }
-        validate_summary(safe_summary)?;
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = load_operation(&tx, operation_id)?
-            .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
-        if !current.status.allows(&next) {
-            bail!(
-                "illegal operation transition: {} -> {}",
-                current.status.as_str(),
-                next.as_str()
-            );
-        }
-        let now = now_ms()?;
-        tx.execute(
-            "UPDATE operations SET status=?1,updated_at_unix_ms=?2,failure_code=?3
-             WHERE operation_id=?4",
-            params![
-                next.as_str(),
-                now as i64,
-                reason_code,
-                operation_id.to_string()
-            ],
-        )?;
-        insert_event(
-            &tx,
-            Some(operation_id),
-            &current.principal,
-            "operation.transition",
-            &current.target,
-            decision,
-            reason_code,
-            None,
-            None,
-            safe_summary,
-            now,
-        )?;
-        tx.commit()?;
-
-        let mut updated = current;
-        updated.status = next;
-        updated.updated_at_unix_ms = now;
-        updated.failure_code = reason_code.map(str::to_owned);
-        Ok(updated)
     }
 
     /// Atomically stores the runtime operation receipt and the accepted transition.
@@ -428,7 +423,10 @@ impl OperationLedger {
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
         if !matches!(&current.status, OperationStatus::Pending) {
-            if current.runtime_operation_id == Some(runtime_operation_id) {
+            if matches!(&current.status, OperationStatus::Accepted | OperationStatus::Running | OperationStatus::Converged)
+                && current.runtime_operation_id == Some(runtime_operation_id)
+                && current.runtime_accepted_at_unix_ms == Some(accepted_at_unix_ms)
+            {
                 tx.commit()?;
                 return Ok(current);
             }
@@ -470,6 +468,87 @@ impl OperationLedger {
         updated.runtime_operation_id = Some(runtime_operation_id);
         updated.runtime_accepted_at_unix_ms = Some(accepted_at_unix_ms);
         updated.runtime_message = Some(message.to_owned());
+        Ok(updated)
+    }
+
+    /// Commit a receipt-bound runtime observation and its audit event atomically.
+    /// The caller must independently authenticate the runtime transport; this
+    /// method is not an externally exposed authorization endpoint.
+    pub fn reconcile_observation(
+        &self,
+        operation_id: Uuid,
+        authenticated: bool,
+        report: Observation,
+    ) -> anyhow::Result<OperationRecord> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_operation(&tx, operation_id)?
+            .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
+        let expected = current.receipt_identity()?;
+        let previous: Option<Vec<u8>> = tx.query_row(
+            "SELECT last_sequence FROM operation_observations WHERE operation_id=?1",
+            [operation_id.to_string()],
+            |row| row.get(0),
+        ).optional()?;
+        let last_sequence = match previous {
+            Some(bytes) => u64::from_be_bytes(
+                bytes.as_slice().try_into().map_err(|_| anyhow!("invalid durable sequence"))?
+            ),
+            None => 0,
+        };
+        let progress = match current.status {
+            OperationStatus::Pending => Progress::Pending,
+            OperationStatus::Accepted => Progress::Accepted,
+            OperationStatus::Running => Progress::Running,
+            OperationStatus::Converged => Progress::Converged,
+            OperationStatus::Failed => Progress::Failed,
+        };
+        // Exact authenticated replay of a previously committed observation is
+        // a read-only success. Foreign, zero, stale and contradictory reports
+        // still fail closed. Never append a second audit event for a replay.
+        if authenticated && expected == report.identity
+            && !expected.process_id.is_nil()
+            && !expected.process_generation.is_nil()
+            && !expected.runtime_operation_id.is_nil()
+            && !expected.idempotency_key.is_nil()
+            && last_sequence != 0 && report.sequence == last_sequence
+            && progress == report.progress
+            && matches!(progress, Progress::Running | Progress::Converged | Progress::Failed)
+        {
+            tx.commit()?;
+            return Ok(current);
+        }
+        if !admit_observation(authenticated, expected, progress, last_sequence, report) {
+            bail!("runtime observation rejected");
+        }
+        let next = match report.progress {
+            Progress::Running => OperationStatus::Running,
+            Progress::Converged => OperationStatus::Converged,
+            Progress::Failed => OperationStatus::Failed,
+            _ => bail!("invalid runtime observation progress"),
+        };
+        let now = now_ms()?;
+        let failure_code = (next == OperationStatus::Failed).then_some("runtime_reported_failure");
+        tx.execute(
+            "INSERT INTO operation_observations(operation_id,last_sequence) VALUES(?1,?2)
+             ON CONFLICT(operation_id) DO UPDATE SET last_sequence=excluded.last_sequence",
+            params![operation_id.to_string(), report.sequence.to_be_bytes().as_slice()],
+        )?;
+        tx.execute(
+            "UPDATE operations SET status=?1,updated_at_unix_ms=?2,failure_code=?3
+             WHERE operation_id=?4",
+            params![next.as_str(), now as i64, failure_code, operation_id.to_string()],
+        )?;
+        insert_event(
+            &tx, Some(operation_id), &current.principal, "operation.reconcile",
+            &current.target, next.as_str(), failure_code, None, None,
+            "Authenticated runtime progress observation", now,
+        )?;
+        tx.commit()?;
+        let mut updated = current;
+        updated.status = next;
+        updated.updated_at_unix_ms = now;
+        updated.failure_code = failure_code.map(str::to_owned);
         Ok(updated)
     }
 
@@ -873,6 +952,55 @@ mod tests {
     }
 
     #[test]
+    fn reconciliation_is_atomic_across_audit_failure_and_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("operations.sqlite");
+        let identity = ReceiptIdentity {
+            process_id: Uuid::new_v4(),
+            process_generation: Uuid::new_v4(),
+            runtime_operation_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4(),
+        };
+        let mut command = intent(identity.idempotency_key);
+        command.target = format!(
+            "process:{}/process-generation:{}/group:payments",
+            identity.process_id, identity.process_generation
+        );
+        let id;
+        {
+            let ledger = OperationLedger::open(&path).unwrap();
+            id = ledger.record_intent(&command).unwrap().0.operation_id;
+            let running = Observation { identity, sequence: u64::MAX - 1, progress: Progress::Running };
+            assert!(ledger.reconcile_observation(id, true, running).is_err());
+            ledger.accept_runtime_operation(id, identity.runtime_operation_id, 1, "accepted").unwrap();
+            assert!(ledger.accept_runtime_operation(id, identity.runtime_operation_id, 2, "accepted").is_err());
+            assert!(ledger.reconcile_observation(id, false, running).is_err());
+            let mut foreign = running;
+            foreign.identity.process_generation = Uuid::new_v4();
+            assert!(ledger.reconcile_observation(id, true, foreign).is_err());
+            ledger.lock().unwrap().execute_batch(
+                "CREATE TRIGGER fail_reconciliation_audit BEFORE INSERT ON audit_events
+                 WHEN NEW.action='operation.reconcile' BEGIN SELECT RAISE(ABORT,'fault injection'); END;"
+            ).unwrap();
+            assert!(ledger.reconcile_observation(id, true, running).is_err());
+            assert_eq!(ledger.get_operation(id).unwrap().unwrap().status, OperationStatus::Accepted);
+            assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
+            ledger.lock().unwrap().execute_batch("DROP TRIGGER fail_reconciliation_audit").unwrap();
+            assert_eq!(ledger.reconcile_observation(id, true, running).unwrap().status, OperationStatus::Running);
+        }
+        let ledger = OperationLedger::open(&path).unwrap();
+        let stale = Observation { identity, sequence: u64::MAX - 1, progress: Progress::Converged };
+        assert!(ledger.reconcile_observation(id, true, stale).is_err());
+        let final_report = Observation { sequence: u64::MAX, ..stale };
+        assert_eq!(ledger.reconcile_observation(id, true, final_report).unwrap().status, OperationStatus::Converged);
+        assert_eq!(ledger.reconcile_observation(id, true, final_report).unwrap().status, OperationStatus::Converged);
+        assert!(ledger.reconcile_observation(id, false, final_report).is_err());
+        let contradiction = Observation { progress: Progress::Failed, ..final_report };
+        assert!(ledger.reconcile_observation(id, true, contradiction).is_err());
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 4);
+    }
+
+    #[test]
     fn intent_is_durable_across_reopen_and_retry_is_idempotent() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("operations.sqlite");
@@ -1087,6 +1215,60 @@ mod tests {
     }
 
     #[test]
+    fn replay_requires_original_runtime_id_and_timestamp() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
+        let runtime_id = Uuid::new_v4();
+        let timestamp = 1_800_000_000_000;
+        ledger
+            .accept_runtime_operation(record.operation_id, runtime_id, timestamp, "accepted")
+            .unwrap();
+        let replay = ledger
+            .accept_runtime_operation(record.operation_id, runtime_id, timestamp, "replay")
+            .unwrap();
+        assert_eq!(replay.runtime_message.as_deref(), Some("accepted"));
+        assert!(
+            ledger
+                .accept_runtime_operation(record.operation_id, runtime_id, timestamp + 1, "replay")
+                .is_err()
+        );
+        assert!(
+            ledger
+                .accept_runtime_operation(record.operation_id, Uuid::new_v4(), timestamp, "replay")
+                .is_err()
+        );
+        let unchanged = ledger.get_operation(record.operation_id).unwrap().unwrap();
+        assert_eq!(unchanged.status, OperationStatus::Accepted);
+        assert_eq!(unchanged.runtime_operation_id, Some(runtime_id));
+        assert_eq!(unchanged.runtime_accepted_at_unix_ms, Some(timestamp));
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
+    }
+
+    #[test]
+    fn receiptless_or_corrupt_legacy_row_cannot_reconcile() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        let boot = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+        let mut command = intent(key);
+        command.target = format!("process:{process}/process-generation:{boot}/group:workers");
+        let id = ledger.record_intent(&command).unwrap().0.operation_id;
+        ledger.accept_runtime_operation(id, runtime, 1, "accepted").unwrap();
+        ledger.lock().unwrap().execute(
+            "UPDATE operations SET runtime_accepted_at_unix_ms=0 WHERE operation_id=?1",
+            [id.to_string()],
+        ).unwrap();
+        assert!(ledger.reconcile_observation(id, true, Observation {
+            identity: ReceiptIdentity { process_id: process, process_generation: boot,
+                runtime_operation_id: runtime, idempotency_key: key },
+            sequence: 1, progress: Progress::Converged,
+        }).is_err());
+        assert_eq!(ledger.get_operation(id).unwrap().unwrap().status, OperationStatus::Accepted);
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
+    }
+
+    #[test]
     fn invalid_runtime_receipt_is_rejected_without_advancing_operation() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
@@ -1155,47 +1337,47 @@ mod tests {
     }
 
     #[test]
-    fn transitions_are_monotonic_and_terminal_states_cannot_reopen() {
+    fn concurrent_receipt_observations_cannot_commit_conflicting_terminal_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let ledger = OperationLedger::open(&path).unwrap();
+        let identity = ReceiptIdentity {
+            process_id: Uuid::new_v4(),
+            process_generation: Uuid::new_v4(),
+            runtime_operation_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4(),
+        };
+        let mut command = intent(identity.idempotency_key);
+        command.target = format!("process:{}/process-generation:{}/group:workers",
+            identity.process_id, identity.process_generation);
+        let id = ledger.record_intent(&command).unwrap().0.operation_id;
+        ledger.accept_runtime_operation(id, identity.runtime_operation_id, 1, "accepted").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [Progress::Converged, Progress::Failed].into_iter().map(|progress| {
+            let db = OperationLedger::open(&path).unwrap();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                db.reconcile_observation(id, true, Observation { identity, sequence: 1, progress })
+            })
+        }).collect();
+        let results: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let record = ledger.get_operation(id).unwrap().unwrap();
+        assert!(matches!(record.status, OperationStatus::Converged | OperationStatus::Failed));
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 3);
+    }
+
+    #[test]
+    fn definitive_rejection_cannot_overwrite_receipt() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
-        ledger
-            .transition(
-                record.operation_id,
-                OperationStatus::Accepted,
-                "accepted",
-                None,
-                "Runtime accepted operation",
-            )
-            .unwrap();
-        ledger
-            .transition(
-                record.operation_id,
-                OperationStatus::Running,
-                "running",
-                None,
-                "Runtime is reconciling desired replicas",
-            )
-            .unwrap();
-        ledger
-            .transition(
-                record.operation_id,
-                OperationStatus::Converged,
-                "converged",
-                None,
-                "Ready replicas match desired replicas",
-            )
-            .unwrap();
-        assert!(
-            ledger
-                .transition(
-                    record.operation_id,
-                    OperationStatus::Running,
-                    "running",
-                    None,
-                    "reopened",
-                )
-                .is_err()
-        );
+        let receipt = Uuid::new_v4();
+        ledger.accept_runtime_operation(record.operation_id, receipt, 1, "accepted").unwrap();
+        assert!(ledger.record_runtime_rejection(record.operation_id, "rejected", "late rejection").is_err());
+        let after = ledger.get_operation(record.operation_id).unwrap().unwrap();
+        assert_eq!(after.status, OperationStatus::Accepted);
+        assert_eq!(after.runtime_operation_id, Some(receipt));
     }
 
     #[test]

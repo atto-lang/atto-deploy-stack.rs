@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Workspace tests
         run: cargo test --workspace --all-targets
@@ -24,3 +26,6 @@ jobs:
 
       - name: Bounded migration model
         run: node formal/verify_topology_migration.mjs
+
+      - name: Exhaustive observability admission model
+        run: python3 formal/verify_actor_observability.py

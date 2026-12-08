@@ -21,7 +21,10 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::require_bearer,
-    ledger::{AuditPage, OperationIntent, OperationRecord, OperationStatus},
+    ledger::{
+        AuditPage, OperationIntent, OperationRecord, OperationStatus,
+        desired_scale::{Decision, DesiredAdmissionError, DesiredScale, validate_dispatch_snapshot},
+    },
     runtime::{RuntimeHttpError, RuntimeOperations, RuntimeTarget},
 };
 
@@ -196,15 +199,38 @@ fn accepted_from_record(record: &OperationRecord) -> Result<Option<OperationAcce
     }))
 }
 
+// A committed intent is the only dispatch admission. Pending duplicates are
+// ambiguous (including a crash before send); do not automatically resend until
+// runtime-side durable deduplication and recovery are qualified.
+fn replay_mutation(record: &OperationRecord) -> Result<OperationAccepted, ApiError> {
+    if let Some(mut accepted) = accepted_from_record(record)? {
+        accepted.message = "Historical runtime acceptance; inspect operation for current status".into();
+        return Ok(accepted);
+    }
+    Err(ApiError::new(
+        StatusCode::CONFLICT,
+        "operation_recovery_required",
+        "Existing command cannot be dispatched again; inspect its durable record",
+        false,
+    ))
+}
+
 async fn record_runtime_acceptance(
     state: &AppState,
     operation_id: Uuid,
     accepted: &OperationAccepted,
-) -> Result<(), ApiError> {
+) -> Result<OperationAccepted, ApiError> {
     if accepted.api_version != API_VERSION
         || accepted.operation_id.is_nil()
         || accepted.accepted_at_unix_ms == 0
+        || accepted.accepted_at_unix_ms > i64::MAX as u64
     {
+        record_dispatch_unknown(
+            state,
+            operation_id,
+            "Runtime receipt was invalid; inspect the durable operation before any further dispatch",
+        )
+        .await?;
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "invalid_runtime_receipt",
@@ -216,13 +242,20 @@ async fn record_runtime_acceptance(
     let runtime_id = accepted.operation_id;
     let accepted_at = accepted.accepted_at_unix_ms;
     let message = "Runtime accepted the operation".to_owned();
-    tokio::task::spawn_blocking(move || {
+    let record = tokio::task::spawn_blocking(move || {
         ledger.accept_runtime_operation(operation_id, runtime_id, accepted_at, &message)
     })
     .await
     .map_err(ledger_failure)?
-    .map(|_| ())
-    .map_err(ledger_failure)
+    .map_err(ledger_failure)?;
+    accepted_from_record(&record)?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "runtime_receipt_not_accepted",
+            "operation is no longer in an accepted state",
+            false,
+        )
+    })
 }
 
 async fn record_dispatch_unknown(
@@ -260,7 +293,13 @@ async fn record_runtime_rejection(
 fn is_definitive_runtime_rejection(error: &anyhow::Error) -> Option<u16> {
     error
         .downcast_ref::<RuntimeHttpError>()
-        .filter(|runtime| (400..500).contains(&runtime.status) && !runtime.retryable)
+        .filter(|runtime| {
+            (400..500).contains(&runtime.status)
+                && !matches!(runtime.status, 408 | 429)
+                && !runtime.retryable
+                && !runtime.code.trim().is_empty()
+                && runtime.code != "invalid_runtime_error"
+        })
         .map(|runtime| runtime.status)
 }
 
@@ -279,11 +318,11 @@ fn validate_snapshot(
     if snapshot.memory.freed_total_bytes > snapshot.memory.allocated_total_bytes {
         return Err("runtime process freed-byte counter exceeds cumulative allocations".into());
     }
-    if snapshot
-        .running_actor_count
-        .saturating_add(snapshot.suspended_actor_count)
-        > snapshot.actor_count
-    {
+    if !atto_control_protocol::observability::valid_state_counts(
+        snapshot.actor_count,
+        snapshot.running_actor_count,
+        snapshot.suspended_actor_count,
+    ) {
         return Err("runtime process state counts exceed total actor count".into());
     }
     if snapshot
@@ -501,51 +540,57 @@ async fn scale_group(
     validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
     validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
+    atto_control_protocol::validate_scale_generation(request.expected_generation).map_err(|e| bad_request(e.to_string()))?;
     validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
     validate_process_generation(request.expected_process_generation)
         .map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
-    let (operation, duplicate) = record_intent(
-        &state,
-        OperationIntent {
-            idempotency_key: request.idempotency_key,
-            kind: "scale_group".into(),
-            target: format!(
-                "process:{process_id}/process-generation:{}/group:{group}",
-                request.expected_process_generation
-            ),
-            principal: "shared-token:local-operator".into(),
-            request_fingerprint: command_fingerprint(&request)?,
-            safe_summary: format!(
-                "Set group {group} desired replicas to {}",
-                request.desired_replicas
-            ),
-            correlation_id: None,
-        },
-    )
-    .await?;
-    if duplicate {
-        if let Some(accepted) = accepted_from_record(&operation)? {
-            return Ok(Json(accepted));
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "mutation_busy", "mutation capacity exhausted", true)
+    })?;
+    // The worker owns capacity before intent admission and until the single
+    // attempt and its ledger result finish, regardless of HTTP cancellation.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let (operation, duplicate) = record_intent(
+            &state,
+            OperationIntent {
+                idempotency_key: request.idempotency_key,
+                kind: "scale_group".into(),
+                target: format!(
+                    "process:{process_id}/process-generation:{}/group:{group}",
+                    request.expected_process_generation
+                ),
+                principal: "shared-token:local-operator".into(),
+                request_fingerprint: command_fingerprint(&request)?,
+                safe_summary: format!(
+                    "Set group {group} desired replicas to {}",
+                    request.desired_replicas
+                ),
+                correlation_id: None,
+            },
+        )
+        .await?;
+        if duplicate {
+            return replay_mutation(&operation).map(Json);
         }
-        if operation.status == OperationStatus::Failed {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "operation_already_failed",
-                "operation already failed; use a new idempotency key for a new attempt",
-                false,
-            ));
-        }
-    }
-    match state.runtime.scale_group(&process, &group, &request).await {
+        send_scale_intent(&state, &process, &group, &request, operation).await
+    }).await.map_err(ledger_failure)?
+}
+
+async fn send_scale_intent(
+    state: &AppState, process: &RuntimeTarget, group: &str,
+    request: &ScaleGroupRequest, operation: OperationRecord,
+) -> Result<Json<OperationAccepted>, ApiError> {
+    match state.runtime.scale_group(process, group, request).await {
         Ok(accepted) => {
-            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(accepted))
+            let receipt = record_runtime_acceptance(state, operation.operation_id, &accepted).await?;
+            Ok(Json(receipt))
         }
         Err(error) => {
             if let Some(status) = is_definitive_runtime_rejection(&error) {
                 record_runtime_rejection(
-                    &state,
+                    state,
                     operation.operation_id,
                     status,
                     "Runtime definitively rejected the scale request",
@@ -553,9 +598,9 @@ async fn scale_group(
                 .await?;
             } else {
                 record_dispatch_unknown(
-                    &state,
+                    state,
                     operation.operation_id,
-                    "Runtime outcome is unknown; retry with the same idempotency key",
+                    "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
                 )
                 .await?;
             }
@@ -591,63 +636,61 @@ async fn deploy(
         ));
     }
     let process = target(&state, process_id).await?;
-    let (operation, duplicate) = record_intent(
-        &state,
-        OperationIntent {
-            idempotency_key: request.idempotency_key,
-            kind: "deploy".into(),
-            target: format!(
-                "process:{process_id}/process-generation:{}/application:{}/group:{}",
-                request.expected_process_generation, request.application, request.group
-            ),
-            principal: "shared-token:local-operator".into(),
-            request_fingerprint: command_fingerprint(&request)?,
-            safe_summary: format!(
-                "Deploy {} version {} with {} replicas",
-                request.application, request.version, request.replicas
-            ),
-            correlation_id: None,
-        },
-    )
-    .await?;
-    if duplicate {
-        if let Some(accepted) = accepted_from_record(&operation)? {
-            return Ok(Json(accepted));
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "mutation_busy", "mutation capacity exhausted", true)
+    })?;
+    // The worker owns capacity before intent admission and until the single
+    // attempt and its ledger result finish, regardless of HTTP cancellation.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let (operation, duplicate) = record_intent(
+            &state,
+            OperationIntent {
+                idempotency_key: request.idempotency_key,
+                kind: "deploy".into(),
+                target: format!(
+                    "process:{process_id}/process-generation:{}/application:{}/group:{}",
+                    request.expected_process_generation, request.application, request.group
+                ),
+                principal: "shared-token:local-operator".into(),
+                request_fingerprint: command_fingerprint(&request)?,
+                safe_summary: format!(
+                    "Deploy {} version {} with {} replicas",
+                    request.application, request.version, request.replicas
+                ),
+                correlation_id: None,
+            },
+        )
+        .await?;
+        if duplicate {
+            return replay_mutation(&operation).map(Json);
         }
-        if operation.status == OperationStatus::Failed {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "operation_already_failed",
-                "operation already failed; use a new idempotency key for a new attempt",
-                false,
-            ));
-        }
-    }
-    match state.runtime.deploy(&process, &request).await {
-        Ok(accepted) => {
-            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(accepted))
-        }
-        Err(error) => {
-            if let Some(status) = is_definitive_runtime_rejection(&error) {
-                record_runtime_rejection(
-                    &state,
-                    operation.operation_id,
-                    status,
-                    "Runtime definitively rejected the deployment request",
-                )
-                .await?;
-            } else {
-                record_dispatch_unknown(
-                    &state,
-                    operation.operation_id,
-                    "Runtime outcome is unknown; retry with the same idempotency key",
-                )
-                .await?;
+        match state.runtime.deploy(&process, &request).await {
+            Ok(accepted) => {
+                let receipt = record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+                Ok(Json(receipt))
             }
-            Err(runtime_failure(error))
+            Err(error) => {
+                if let Some(status) = is_definitive_runtime_rejection(&error) {
+                    record_runtime_rejection(
+                        &state,
+                        operation.operation_id,
+                        status,
+                        "Runtime definitively rejected the deployment request",
+                    )
+                    .await?;
+                } else {
+                    record_dispatch_unknown(
+                        &state,
+                        operation.operation_id,
+                        "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
+                    )
+                    .await?;
+                }
+                Err(runtime_failure(error))
+            }
         }
-    }
+    }).await.map_err(ledger_failure)?
 }
 
 async fn restart_actor(
@@ -669,67 +712,65 @@ async fn restart_actor(
     }
     let process = target(&state, process_id).await?;
     let actor: ActorRef = request.actor.clone();
-    let (operation, duplicate) = record_intent(
-        &state,
-        OperationIntent {
-            idempotency_key: request.idempotency_key,
-            kind: "restart_actor".into(),
-            target: format!(
-                "process:{process_id}/process-generation:{}/actor:{}/generation:{}",
-                request.expected_process_generation, actor.id, actor.generation
-            ),
-            principal: "shared-token:local-operator".into(),
-            request_fingerprint: command_fingerprint(&request)?,
-            safe_summary: format!(
-                "Request restart for actor {} generation {}",
-                actor.id, actor.generation
-            ),
-            correlation_id: None,
-        },
-    )
-    .await?;
-    if duplicate {
-        if let Some(accepted) = accepted_from_record(&operation)? {
-            return Ok(Json(accepted));
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "mutation_busy", "mutation capacity exhausted", true)
+    })?;
+    // The worker owns capacity before intent admission and until the single
+    // attempt and its ledger result finish, regardless of HTTP cancellation.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let (operation, duplicate) = record_intent(
+            &state,
+            OperationIntent {
+                idempotency_key: request.idempotency_key,
+                kind: "restart_actor".into(),
+                target: format!(
+                    "process:{process_id}/process-generation:{}/actor:{}/generation:{}",
+                    request.expected_process_generation, actor.id, actor.generation
+                ),
+                principal: "shared-token:local-operator".into(),
+                request_fingerprint: command_fingerprint(&request)?,
+                safe_summary: format!(
+                    "Request restart for actor {} generation {}",
+                    actor.id, actor.generation
+                ),
+                correlation_id: None,
+            },
+        )
+        .await?;
+        if duplicate {
+            return replay_mutation(&operation).map(Json);
         }
-        if operation.status == OperationStatus::Failed {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "operation_already_failed",
-                "operation already failed; use a new idempotency key for a new attempt",
-                false,
-            ));
-        }
-    }
-    match state
-        .runtime
-        .restart_actor(&process, &actor, &request)
-        .await
-    {
-        Ok(accepted) => {
-            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(accepted))
-        }
-        Err(error) => {
-            if let Some(status) = is_definitive_runtime_rejection(&error) {
-                record_runtime_rejection(
-                    &state,
-                    operation.operation_id,
-                    status,
-                    "Runtime definitively rejected the actor restart request",
-                )
-                .await?;
-            } else {
-                record_dispatch_unknown(
-                    &state,
-                    operation.operation_id,
-                    "Runtime outcome is unknown; retry with the same idempotency key",
-                )
-                .await?;
+        match state
+            .runtime
+            .restart_actor(&process, &actor, &request)
+            .await
+        {
+            Ok(accepted) => {
+                let receipt = record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+                Ok(Json(receipt))
             }
-            Err(runtime_failure(error))
+            Err(error) => {
+                if let Some(status) = is_definitive_runtime_rejection(&error) {
+                    record_runtime_rejection(
+                        &state,
+                        operation.operation_id,
+                        status,
+                        "Runtime definitively rejected the actor restart request",
+                    )
+                    .await?;
+                } else {
+                    record_dispatch_unknown(
+                        &state,
+                        operation.operation_id,
+                        "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
+                    )
+                    .await?;
+                }
+                Err(runtime_failure(error))
+            }
         }
-    }
+    }).await.map_err(ledger_failure)?
 }
 
 #[derive(Deserialize)]
@@ -757,6 +798,84 @@ async fn get_operation(
     })
 }
 
+// Blocking work retains its permit even if the waiting HTTP future is dropped.
+async fn slot_blocking<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(tokio::sync::OwnedSemaphorePermit, T), ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let result = work();
+        (permit, result)
+    }).await.map_err(ledger_failure)
+}
+
+/// Explicit authenticated poll; ordinary GET remains read-only.
+async fn reconcile_operation(
+    State(state): State<AppState>,
+    Path(operation_id): Path<Uuid>,
+) -> Result<Json<OperationRecord>, ApiError> {
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy", "reconciliation capacity exhausted", true)
+    })?;
+    let ledger = state.ledger.clone();
+    let (permit, lookup) = slot_blocking(permit, move || ledger.get_operation(operation_id)).await?;
+    let current = lookup.map_err(ledger_failure)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_operation", "unknown operation ID", false))?;
+    if matches!(&current.status, OperationStatus::Converged | OperationStatus::Failed) {
+        return Ok(Json(current));
+    }
+    let expected = current.receipt_identity().map_err(|_| ApiError::new(
+        StatusCode::CONFLICT, "receipt_required", "durable runtime receipt required", false
+    ))?;
+    let process = target(&state, expected.process_id).await?;
+    // Authentication is provided by the configured runtime client (HTTPS or
+    // operator-trusted loopback). The operator cannot submit an observation.
+    let report = state.runtime.operation_observation(&process, expected).await.map_err(|_| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "runtime_observation_unavailable", "runtime observation unavailable or invalid", true)
+    })?;
+    let ledger = state.ledger.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        // Keep the slot until the blocking transaction finishes, even if the
+        // HTTP caller disconnects while the commit is in progress.
+        let _permit = permit;
+        ledger.reconcile_observation(operation_id, true, report)
+    })
+        .await.map_err(ledger_failure)?.map_err(ledger_failure)?;
+    Ok(Json(updated))
+}
+
+/// Recovery accepts no caller receipt and never reissues a pending command.
+async fn recover_operation(
+    State(state): State<AppState>,
+    Path(operation_id): Path<Uuid>,
+) -> Result<Json<OperationRecord>, ApiError> {
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy", "reconciliation capacity exhausted", true)
+    })?;
+    let ledger = state.ledger.clone();
+    let (permit, lookup) = slot_blocking(permit, move || ledger.get_operation(operation_id)).await?;
+    let current = lookup.map_err(ledger_failure)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_operation", "unknown operation ID", false))?;
+    if current.status != OperationStatus::Pending {
+        return Ok(Json(current));
+    }
+    let expected = current.recovery_identity().map_err(|_| {
+        ApiError::new(StatusCode::CONFLICT, "recovery_identity_required", "durable command identity required", false)
+    })?;
+    let process = target(&state, expected.process_id).await?;
+    let receipt = state.runtime.recover_operation(&process, &expected).await.map_err(|_| {
+        // Even an authenticated 404 does not prove nonexecution.
+        ApiError::new(StatusCode::BAD_GATEWAY, "runtime_receipt_unavailable", "authoritative receipt unavailable; do not redispatch", true)
+    })?;
+    let ledger = state.ledger.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ledger.accept_runtime_operation(operation_id, receipt.operation_id, receipt.accepted_at_unix_ms,
+            "Runtime accepted the operation")
+    }).await.map_err(ledger_failure)?.map_err(ledger_failure)?;
+    Ok(Json(updated))
+}
+
 async fn get_operation_by_key(
     State(state): State<AppState>,
     Path(key): Path<Uuid>,
@@ -775,6 +894,226 @@ async fn get_operation_by_key(
             false,
         )
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredScaleUpdate {
+    api_version: u16,
+    expected_revision: i64,
+    replicas: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredScaleReserve {
+    api_version: u16,
+}
+
+fn desired_failure(error: anyhow::Error) -> ApiError {
+    match error.downcast_ref::<DesiredAdmissionError>() {
+        Some(DesiredAdmissionError::RevisionConflict) => ApiError::new(
+            StatusCode::CONFLICT,
+            "desired_revision_conflict",
+            "desired revision changed; inspect before updating",
+            false,
+        ),
+        Some(DesiredAdmissionError::CapacityExhausted) => ApiError::new(
+            StatusCode::CONFLICT,
+            "desired_capacity_exhausted",
+            "desired group capacity exhausted",
+            false,
+        ),
+        None => ledger_failure(error),
+    }
+}
+
+async fn get_desired_scale(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+) -> Result<Json<DesiredScale>, ApiError> {
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    target(&state, process_id).await?;
+    let ledger = state.ledger.clone();
+    let row = tokio::task::spawn_blocking(move || ledger.desired_scale(process_id, &group))
+        .await
+        .map_err(ledger_failure)?
+        .map_err(desired_failure)?;
+    row.map(Json).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "unknown_desired_scale",
+            "desired scale has not been configured",
+            false,
+        )
+    })
+}
+
+async fn put_desired_scale(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+    Json(request): Json<DesiredScaleUpdate>,
+) -> Result<Json<DesiredScale>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    validate_replica_count(request.replicas).map_err(|e| bad_request(e.to_string()))?;
+    if request.expected_revision < 0 {
+        return Err(bad_request("expected revision must be non-negative"));
+    }
+    target(&state, process_id).await?;
+    let ledger = state.ledger.clone();
+    let row = tokio::task::spawn_blocking(move || {
+        ledger.set_desired_scale(process_id, &group, request.expected_revision, request.replicas)
+    })
+    .await
+    .map_err(ledger_failure)?
+    .map_err(desired_failure)?;
+    Ok(Json(row))
+}
+
+// The operator supplies no snapshot, endpoint, generation or timestamp.
+// Fetch directly from the registered TLS runtime using the configured token.
+async fn reserve_desired_scale(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+    Json(request): Json<DesiredScaleReserve>,
+) -> Result<Json<Decision>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    let process = target(&state, process_id).await?;
+    if process.endpoint.scheme() != "https"
+        || process.endpoint.host_str().is_none()
+        || !process.endpoint.username().is_empty()
+        || process.endpoint.password().is_some()
+        || process.endpoint.query().is_some()
+        || process.endpoint.fragment().is_some()
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "authenticated_runtime_required",
+            "reservation requires a registered HTTPS runtime",
+            false,
+        ));
+    }
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy", "reconciliation capacity exhausted", true)
+    })?;
+    let snapshot = state.runtime.snapshot(&process).await.map_err(|_| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "runtime_snapshot_unavailable", "runtime snapshot unavailable", true)
+    })?;
+    let snapshot = validate_snapshot(&process, snapshot).map_err(|message| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "invalid_runtime_snapshot", message, false)
+    })?;
+    let ledger = state.ledger.clone();
+    let decision = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ledger.reserve_desired_scale(process_id, &group, &snapshot)
+    })
+    .await
+    .map_err(ledger_failure)?
+    .map_err(desired_failure)?;
+    Ok(Json(decision))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredScaleDispatch {
+    api_version: u16,
+    idempotency_key: Uuid,
+}
+
+// Explicit operator-triggered first attempt only. No caller-supplied command,
+// endpoint or snapshot. A previously committed intent cannot authorize resend.
+async fn dispatch_desired_scale(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+    Json(request): Json<DesiredScaleDispatch>,
+) -> Result<Json<OperationAccepted>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
+    let process = target(&state, process_id).await?;
+    if process.endpoint.scheme() != "https" || process.endpoint.host_str().is_none()
+        || !process.endpoint.username().is_empty() || process.endpoint.password().is_some()
+        || process.endpoint.query().is_some() || process.endpoint.fragment().is_some() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "authenticated_runtime_required",
+            "dispatch requires a registered HTTPS runtime", false));
+    }
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy",
+            "reconciliation capacity exhausted", true)
+    })?;
+    let ledger = state.ledger.clone();
+    let lookup_group = group.clone();
+    let (permit, lookup) = slot_blocking(permit, move || ledger.desired_scale(process_id, &lookup_group)).await?;
+    let ticket = lookup.map_err(desired_failure)?
+        .and_then(|row| row.pending)
+        .filter(|ticket| ticket.request.idempotency_key == request.idempotency_key)
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "reservation_required",
+            "matching durable reservation required", false))?;
+    let snapshot = state.runtime.snapshot(&process).await.map_err(|_| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "runtime_snapshot_unavailable",
+            "runtime snapshot unavailable", true)
+    })?;
+    let snapshot = validate_snapshot(&process, snapshot).map_err(|_| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "invalid_runtime_snapshot",
+            "runtime snapshot invalid", false)
+    })?;
+    validate_dispatch_snapshot(process_id, &group, &ticket, &snapshot).map_err(|_| {
+        ApiError::new(StatusCode::CONFLICT, "reservation_fence_failed",
+            "reserved runtime generation no longer matches observation", false)
+    })?;
+    let ledger = state.ledger.clone();
+    let claim_group = group.clone();
+    let key = ticket.request.idempotency_key;
+    let revision = ticket.revision;
+    let (permit, claim) = slot_blocking(permit, move || {
+        ledger.record_reserved_scale_intent(process_id, &claim_group, key, revision, &snapshot)
+    }).await?;
+    let (request, operation, duplicate) = claim.map_err(desired_failure)?;
+    if duplicate {
+        return replay_mutation(&operation).map(Json);
+    }
+    // Once admitted, complete the single network attempt and its ledger write
+    // even if the HTTP client disconnects. The bounded worker owns the slot.
+    tokio::spawn(async move {
+        let _permit = permit;
+        send_scale_intent(&state, &process, &group, &request, operation).await
+    }).await.map_err(ledger_failure)?
+}
+
+/// Settle the exact durable reservation using a new server-fetched snapshot.
+async fn settle_desired_scale(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+    Json(request): Json<DesiredScaleDispatch>,
+) -> Result<StatusCode, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
+    let process = target(&state, process_id).await?;
+    if process.endpoint.scheme() != "https" {
+        return Err(ApiError::new(StatusCode::CONFLICT, "authenticated_runtime_required",
+            "settlement requires a registered HTTPS runtime", false));
+    }
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy",
+            "reconciliation capacity exhausted", true)
+    })?;
+    let snapshot = state.runtime.snapshot(&process).await.map_err(|_| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "runtime_snapshot_unavailable",
+            "runtime snapshot unavailable", true)
+    })?;
+    let snapshot = validate_snapshot(&process, snapshot).map_err(|_| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "invalid_runtime_snapshot",
+            "runtime snapshot invalid", false)
+    })?;
+    let ledger = state.ledger.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ledger.settle_desired_scale(process_id, &group, request.idempotency_key, &snapshot)
+    }).await.map_err(ledger_failure)?.map_err(desired_failure)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_audit_events(
@@ -810,7 +1149,25 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
             "/processes/{process_id}/actors/{actor_id}/restart",
             post(restart_actor),
         )
+        .route(
+            "/processes/{process_id}/groups/{group}/desired-scale",
+            get(get_desired_scale).put(put_desired_scale),
+        )
+        .route(
+            "/processes/{process_id}/groups/{group}/desired-scale/reserve",
+            post(reserve_desired_scale),
+        )
+        .route(
+            "/processes/{process_id}/groups/{group}/desired-scale/dispatch",
+            post(dispatch_desired_scale),
+        )
+        .route(
+            "/processes/{process_id}/groups/{group}/desired-scale/settle",
+            post(settle_desired_scale),
+        )
         .route("/operations/{operation_id}", get(get_operation))
+        .route("/operations/{operation_id}/reconcile", post(reconcile_operation))
+        .route("/operations/{operation_id}/recover", post(recover_operation))
         .route("/operations/by-key/{key}", get(get_operation_by_key))
         .route("/audit/events", get(list_audit_events))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -829,6 +1186,146 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_lookup_does_not_release_slot_before_blocking_work_finishes() {
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(slot_blocking(permit, move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        started_rx.await.unwrap();
+        task.abort();
+        assert!(task.await.is_err());
+        assert_eq!(slots.available_permits(), 0);
+        release_tx.send(()).unwrap();
+        let restored = tokio::time::timeout(
+            std::time::Duration::from_secs(2), slots.clone().acquire_owned(),
+        ).await.unwrap().unwrap();
+        drop(restored);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn saturated_mutation_slots_do_not_publish_intent() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let process = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        let request = ScaleGroupRequest {
+            api_version: API_VERSION, desired_replicas: 2, expected_generation: 1,
+            expected_process_generation: Uuid::new_v4(), idempotency_key: key,
+        };
+        let mut registry = crate::runtime::RuntimeRegistry::default();
+        registry.insert(RuntimeTarget::new(process, url::Url::parse("http://127.0.0.1:1/").unwrap(),
+            "fixture-runtime-token".to_owned())).unwrap();
+        let state = AppState::new(registry,
+            crate::runtime::HttpRuntimeClient::new(std::time::Duration::from_secs(1)).unwrap(),
+            crate::ledger::OperationLedger::open_in_memory().unwrap());
+        let permits = state.reconciliation_slots.clone().try_acquire_many_owned(16).unwrap();
+        let response = router(state.clone(), std::sync::Arc::from("fixture-token"))
+            .oneshot(Request::builder().method("POST")
+                .uri(format!("/api/v2/processes/{process}/groups/workers/scale"))
+                .header("authorization", "Bearer fixture-token")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&request).unwrap())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(state.ledger.get_operation_by_key(key).unwrap().is_none());
+        assert!(state.ledger.list_audit(None, 10).unwrap().events.is_empty());
+        drop(permits);
+        assert_eq!(state.reconciliation_slots.available_permits(), 16);
+    }
+
+    #[tokio::test]
+    async fn pending_scale_duplicate_does_not_reach_runtime() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let process = Uuid::new_v4();
+        let boot = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        let request = ScaleGroupRequest {
+            api_version: API_VERSION, desired_replicas: 2, expected_generation: 1,
+            expected_process_generation: boot, idempotency_key: key,
+        };
+        let mut registry = crate::runtime::RuntimeRegistry::default();
+        registry.insert(RuntimeTarget::new(process, url::Url::parse("http://127.0.0.1:1/").unwrap(),
+            "fixture-runtime-token".to_owned())).unwrap();
+        let ledger = crate::ledger::OperationLedger::open_in_memory().unwrap();
+        let (record, _) = ledger.record_intent(&OperationIntent {
+            idempotency_key: key, kind: "scale_group".into(),
+            target: format!("process:{process}/process-generation:{boot}/group:workers"),
+            principal: "shared-token:local-operator".into(),
+            request_fingerprint: command_fingerprint(&request).unwrap(),
+            safe_summary: "fixture".into(), correlation_id: None,
+        }).unwrap();
+        let state = AppState::new(registry,
+            crate::runtime::HttpRuntimeClient::new(std::time::Duration::from_secs(1)).unwrap(), ledger);
+        let response = router(state.clone(), std::sync::Arc::from("fixture-token"))
+            .oneshot(Request::builder().method("POST")
+                .uri(format!("/api/v2/processes/{process}/groups/workers/scale"))
+                .header("authorization", "Bearer fixture-token")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&request).unwrap())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(state.ledger.get_operation(record.operation_id).unwrap().unwrap().status, OperationStatus::Pending);
+        assert_eq!(state.ledger.list_audit(None, 10).unwrap().events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn desired_scale_api_requires_auth_and_cas_and_refuses_caller_snapshots() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let process = Uuid::new_v4();
+        let mut registry = crate::runtime::RuntimeRegistry::default();
+        registry
+            .insert(RuntimeTarget::new(
+                process,
+                url::Url::parse("http://127.0.0.1:1/").unwrap(),
+                "runtime-fixture-token".to_owned(),
+            ))
+            .unwrap();
+        let state = AppState::new(
+            registry,
+            crate::runtime::HttpRuntimeClient::new(std::time::Duration::from_secs(1)).unwrap(),
+            crate::ledger::OperationLedger::open_in_memory().unwrap(),
+        );
+        let app = router(state.clone(), std::sync::Arc::from("fixture-token"));
+        let path = format!("/api/v2/processes/{process}/groups/workers/desired-scale");
+        for (method, suffix, auth, body, expected) in [
+            ("PUT", "", false, r#"{"api_version":2,"expected_revision":0,"replicas":3}"#, StatusCode::UNAUTHORIZED),
+            ("GET", "", true, "", StatusCode::NOT_FOUND),
+            ("PUT", "", true, r#"{"api_version":2,"expected_revision":0,"replicas":3}"#, StatusCode::OK),
+            ("PUT", "", true, r#"{"api_version":2,"expected_revision":0,"replicas":4}"#, StatusCode::CONFLICT),
+            ("GET", "", true, "", StatusCode::OK),
+            ("POST", "/reserve", true, r#"{"api_version":2,"snapshot":{}}"#, StatusCode::UNPROCESSABLE_ENTITY),
+            ("POST", "/reserve", true, r#"{"api_version":2}"#, StatusCode::CONFLICT),
+            ("POST", "/dispatch", true, r#"{"api_version":2,"idempotency_key":"00000000-0000-0000-0000-000000000001"}"#, StatusCode::CONFLICT),
+            ("POST", "/settle", true, r#"{"api_version":2,"idempotency_key":"00000000-0000-0000-0000-000000000001"}"#, StatusCode::CONFLICT),
+            ("POST", "/settle", false, r#"{"api_version":2,"idempotency_key":"00000000-0000-0000-0000-000000000001"}"#, StatusCode::UNAUTHORIZED),
+        ] {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(format!("{path}{suffix}"))
+                .header("content-type", "application/json");
+            if auth {
+                request = request.header("authorization", "Bearer fixture-token");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let row = state.ledger.desired_scale(process, "workers").unwrap().unwrap();
+        assert_eq!((row.revision, row.replicas), (1, 3));
+        assert!(row.pending.is_none());
+        assert_eq!(state.ledger.list_audit(None, 10).unwrap().events.len(), 1);
+    }
 
     #[tokio::test]
     async fn operation_lookup_by_key_is_authenticated_and_read_only() {
@@ -879,6 +1376,27 @@ mod tests {
             }
         }
         assert_eq!(state.ledger.list_audit(None, 10).unwrap().events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconciliation_capacity_rejects_before_lookup_and_releases_slot() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let state = AppState::new(
+            crate::runtime::RuntimeRegistry::default(),
+            crate::runtime::HttpRuntimeClient::new(std::time::Duration::from_secs(1)).unwrap(),
+            crate::ledger::OperationLedger::open_in_memory().unwrap(),
+        );
+        let app = router(state.clone(), std::sync::Arc::from("fixture-token"));
+        let all = state.reconciliation_slots.clone().try_acquire_many_owned(16).unwrap();
+        let request = || Request::builder().method("POST")
+            .uri(format!("/api/v2/operations/{}/reconcile", Uuid::new_v4()))
+            .header("authorization", "Bearer fixture-token")
+            .body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(request()).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(all);
+        assert_eq!(app.oneshot(request()).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(state.reconciliation_slots.available_permits(), 16);
     }
 
     #[test]

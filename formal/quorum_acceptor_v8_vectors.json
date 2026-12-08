@@ -1,0 +1,197 @@
+{
+  "version": 1,
+  "scope": "Pure single-slot acceptor transitions; no consensus, network, storage or runtime execution claim",
+  "encoding": "value integer n denotes 32 repeated bytes n; ballots are unsigned 64-bit; fixtures use small integers",
+  "backends": [
+    "java",
+    "rs",
+    "llvm",
+    "net",
+    "cranelift",
+    "wasm",
+    "js",
+    "forge",
+    "wasmtime"
+  ],
+  "cases": [
+    {
+      "id": "zero-ballot",
+      "state": {
+        "promise": 0,
+        "accepted": null
+      },
+      "op": {
+        "kind": "prepare",
+        "ballot": 0
+      },
+      "expected": {
+        "reject": "ZeroBallot"
+      }
+    },
+    {
+      "id": "stale-prepare",
+      "state": {
+        "promise": 2,
+        "accepted": null
+      },
+      "op": {
+        "kind": "prepare",
+        "ballot": 1
+      },
+      "expected": {
+        "reject": "StaleBallot"
+      }
+    },
+    {
+      "id": "stale-accept",
+      "state": {
+        "promise": 2,
+        "accepted": null
+      },
+      "op": {
+        "kind": "accept",
+        "ballot": 1,
+        "value": 1
+      },
+      "expected": {
+        "reject": "StaleBallot"
+      }
+    },
+    {
+      "id": "promise-advance",
+      "state": {
+        "promise": 1,
+        "accepted": {
+          "ballot": 1,
+          "value": 1
+        }
+      },
+      "op": {
+        "kind": "prepare",
+        "ballot": 2
+      },
+      "expected": {
+        "promise": 2,
+        "accepted": {
+          "ballot": 1,
+          "value": 1
+        }
+      }
+    },
+    {
+      "id": "accept-first",
+      "state": {
+        "promise": 0,
+        "accepted": null
+      },
+      "op": {
+        "kind": "accept",
+        "ballot": 1,
+        "value": 1
+      },
+      "expected": {
+        "promise": 1,
+        "accepted": {
+          "ballot": 1,
+          "value": 1
+        }
+      }
+    },
+    {
+      "id": "same-ballot-replay",
+      "state": {
+        "promise": 1,
+        "accepted": {
+          "ballot": 1,
+          "value": 1
+        }
+      },
+      "op": {
+        "kind": "accept",
+        "ballot": 1,
+        "value": 1
+      },
+      "expected": {
+        "promise": 1,
+        "accepted": {
+          "ballot": 1,
+          "value": 1
+        }
+      }
+    },
+    {
+      "id": "same-ballot-conflict",
+      "state": {
+        "promise": 1,
+        "accepted": {
+          "ballot": 1,
+          "value": 1
+        }
+      },
+      "op": {
+        "kind": "accept",
+        "ballot": 1,
+        "value": 2
+      },
+      "expected": {
+        "reject": "ConflictingValue"
+      }
+    },
+    {
+      "id": "higher-ballot-accept",
+      "state": {
+        "promise": 1,
+        "accepted": {
+          "ballot": 1,
+          "value": 1
+        }
+      },
+      "op": {
+        "kind": "accept",
+        "ballot": 2,
+        "value": 1
+      },
+      "expected": {
+        "promise": 2,
+        "accepted": {
+          "ballot": 2,
+          "value": 1
+        }
+      }
+    },
+    {
+      "id": "invalid-snapshot",
+      "state": {
+        "promise": 1,
+        "accepted": {
+          "ballot": 2,
+          "value": 1
+        }
+      },
+      "op": {
+        "kind": "prepare",
+        "ballot": 2
+      },
+      "expected": {
+        "reject": "InvalidSnapshot"
+      }
+    },
+    {
+      "id": "zero-accepted-ballot",
+      "state": {
+        "promise": 1,
+        "accepted": {
+          "ballot": 0,
+          "value": 1
+        }
+      },
+      "op": {
+        "kind": "prepare",
+        "ballot": 2
+      },
+      "expected": {
+        "reject": "InvalidSnapshot"
+      }
+    }
+  ]
+}

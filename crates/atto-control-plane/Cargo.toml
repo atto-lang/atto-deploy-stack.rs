@@ -23,7 +23,10 @@ url = "2"
 uuid.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
+signed-quorum-reference = { path = "../../verification/signed-quorum" }
 libc = "0.2"
+
+ed25519-dalek = "=2.2.0"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -18,10 +18,99 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Assert exact candidate checkout
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          git rev-parse 'HEAD^{tree}'
+      - name: Verify runtime response classification model
+        run: |
+          python3 formal/verify_runtime_response.py
+          python3 formal/verify_actor_observability.py
+          python3 formal/verify_operation_ledger_v2.py
+          node formal/verify_topology_graph.mjs
+          node formal/verify_supervisor_reconciliation.mjs
+          node formal/verify_observation_sequence.mjs
+          node formal/verify_operator_auth_admission.mjs
+          node formal/verify_runtime_registry_admission.mjs
+          node formal/verify_reconciliation_replay.mjs
+          node formal/verify_runtime_rejection_policy.mjs
+          node formal/verify_restart_admission.mjs
+          node formal/verify_desired_scale_settlement.mjs
+          node formal/verify_reservation_recovery.mjs
+          node formal/verify_scale_settlement.mjs
+          node formal/verify_scale_freshness.mjs
+          node formal/verify_topology_migration.mjs
+          python3 formal/verify_reconciliation_sqlite.py
+          python3 -O formal/verify_reconciliation_sqlite.py
+          python3 formal/verify_concurrent_settlement.py
+          python3 -O formal/verify_concurrent_settlement.py
+          python3 formal/verify_scale_audit_sqlite.py
+          python3 -O formal/verify_scale_audit_sqlite.py
+          python3 formal/verify_desired_capacity_sqlite.py
+          python3 -O formal/verify_desired_capacity_sqlite.py
+          node formal/verify_desired_capacity.mjs
+          node formal/verify_first_dispatch.mjs
+          node formal/verify_runtime_receipt_replay.mjs
+          node formal/verify_pending_receipt_recovery.mjs
+          python3 formal/verify_reservation_intent.py
+          node formal/verify_actor_query_admission.mjs
+          node formal/verify_receipt_required_transitions.mjs
+          node formal/verify_mutation_slot_ownership.mjs
+          python3 formal/verify_runtime_dedup.py
+          python3 formal/verify_slot_reconcile.py
+          node formal/verify_multislot_capacity.mjs
+          python3 formal/verify_capacity_sqlite.py
+          node formal/verify_multiprovider_fence.mjs
+          python3 formal/verify_multiprovider_sqlite.py
+          python3 formal/verify_membership_union.py
+          python3 formal/verify_membership_sqlite.py
+          clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=step -O2 formal/membership_admission.c -o /tmp/membership.wasm
+          python3 formal/membership_corpus.py > /tmp/membership.jsonl
+          node formal/verify_membership_wasm.mjs /tmp/membership.wasm /tmp/membership.jsonl
+          python3 formal/durable_quorum_v9_reference.py
+          node formal/durable_quorum_v9.mjs
+          node formal/verify_async_quorum.mjs
+          python3 formal/durable_ballot_v10_reference.py
+          python3 formal/immutable_proposal_v11_reference.py
+          node formal/immutable_proposal_v11.mjs
+          node formal/verify_phase_one_selection.mjs
+          clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=decision -Wl,--export=next_p -Wl,--export=next_a -Wl,--export=next_v -O2 formal/quorum_width.c -o /tmp/quorum-width.wasm
+          node formal/verify_quorum_width.mjs /tmp/quorum-width.wasm
+          node formal/ownership_epoch_v7.mjs
+          node formal/ownership_epoch_v7_reference.mjs
+          node formal/quorum_authority_v8.mjs
+          python3 formal/verify_retention.py
+          python3 -O formal/verify_retention.py
+          python3 formal/verify_producer_retention.py
+          python3 -O formal/verify_producer_retention.py
+          clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=admit -O2 formal/runtime_dedup_admission.c -o /tmp/runtime-dedup.wasm
+          node formal/verify_runtime_dedup_wasm.mjs /tmp/runtime-dedup.wasm
+          node formal/verify_atomic_ownership_batch.mjs
+          python3 formal/verify_desired_capacity.py
+          python3 formal/verify_scale_crash.py
+          python3 formal/verify_scale_sqlite.py
+          python3 formal/verify_first_dispatch_sqlite.py
+          python3 -O formal/verify_first_dispatch_sqlite.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install native Z3 solver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libz3-4
+      - run: python3 formal/verify_inductive_models.py
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --all-targets
+      - run: cargo test --manifest-path verification/runtime-receipt-journal/Cargo.toml
+      - run: cargo test --manifest-path verification/runtime-receipt-journal/Cargo.toml --release
+      - run: cargo test --manifest-path verification/signed-quorum/Cargo.toml
+      - run: cargo test --manifest-path verification/signed-quorum/Cargo.toml --release
       - run: cargo clippy --workspace --all-targets -- -D warnings
