@@ -265,6 +265,20 @@ impl OperationLedger {
         &self,
         intent: &OperationIntent,
     ) -> anyhow::Result<(OperationRecord, bool)> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::record_intent_in_transaction(&tx, intent)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn record_intent_in_transaction(
+        tx: &Transaction<'_>,
+        intent: &OperationIntent,
+    ) -> anyhow::Result<(OperationRecord, bool)> {
+        if intent.idempotency_key.is_nil() {
+            bail!("idempotency key must not be nil");
+        }
         validate_field("kind", &intent.kind, 128)?;
         validate_field("target", &intent.target, 512)?;
         validate_field("principal", &intent.principal, 256)?;
@@ -274,8 +288,6 @@ impl OperationLedger {
             validate_field("correlation ID", value, 128)?;
         }
 
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<OperationRecord> = tx
             .query_row(
                 "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
@@ -295,7 +307,6 @@ impl OperationLedger {
             {
                 bail!("idempotency key was already used for a different command");
             }
-            tx.commit()?;
             return Ok((record, true));
         }
 
@@ -317,7 +328,7 @@ impl OperationLedger {
             ],
         )?;
         insert_event(
-            &tx,
+            tx,
             Some(operation_id),
             &intent.principal,
             "operation.intent",
@@ -329,7 +340,6 @@ impl OperationLedger {
             &intent.safe_summary,
             now,
         )?;
-        tx.commit()?;
 
         Ok((
             OperationRecord {
