@@ -67,6 +67,11 @@ jobs:
           "$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_prepare_requests_v23.py
       - run: node formal/verify_prepare_admission_v23.mjs
       - run: node formal/verify_decision_v24.mjs
+      - run: node formal/verify_quorum_wire_v25.mjs
+      - name: Compile and execute standalone wire Wasm reference
+        run: |
+          clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export=input -Wl,--export=decode -Wl,--export-memory -o "$RUNNER_TEMP/quorum-wire-v25.wasm" formal/quorum_wire_v25.c
+          node formal/verify_quorum_wire_wasm_v25.mjs "$RUNNER_TEMP/quorum-wire-v25.wasm"
       - run: '"$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_phase_two_v24.py'
       - run: node formal/verify_async_quorum_durable.mjs
       - run: python3 formal/durable_ballot_v10_reference.py
