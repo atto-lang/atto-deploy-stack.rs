@@ -80,6 +80,7 @@ jobs:
           python3 formal/durable_ballot_v10_reference.py
           python3 formal/immutable_proposal_v11_reference.py
           node formal/immutable_proposal_v11.mjs
+          node formal/verify_phase_one_selection.mjs
           clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=decision -Wl,--export=next_p -Wl,--export=next_a -Wl,--export=next_v -O2 formal/quorum_width.c -o /tmp/quorum-width.wasm
           node formal/verify_quorum_width.mjs /tmp/quorum-width.wasm
           node formal/ownership_epoch_v7.mjs

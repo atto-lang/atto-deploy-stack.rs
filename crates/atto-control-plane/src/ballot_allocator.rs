@@ -2,7 +2,7 @@
 //! proposer IDs must be assigned by an external authority and never reused
 //! within a single-slot acceptor domain. Restoring an old store is NOT safe.
 //! Phase 1 may use an allocated ballot. Phase 2 MUST use a successfully bound
-//! proposal only; this module does not validate the phase-1 quorum.
+//! proposal only; the public binding path checks a preauthenticated fixed roster.
 use anyhow::{Context, Result, ensure};
 use crate::durable_acceptor::private_path;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -114,11 +114,21 @@ impl BallotAllocator {
         Ok(candidate)
     }
 
+    /// Select the safe phase-2 value from a trusted fixed roster and
+    /// preauthenticated prepare replies, then commit the immutable binding.
+    pub fn bind_from_prepare(
+        &mut self, ballot: u64, roster: &[[u8;16]],
+        replies: &[crate::phase_one::PrepareReply], fallback: [u8;32],
+    ) -> Result<BoundProposal> {
+        let value = crate::phase_one::select_value(self.domain, ballot, roster, replies, fallback)?;
+        self.bind(ballot, value)
+    }
+
     /// Persist the phase-2 proposal for the currently allocated ballot.
     /// Same-value replay is safe; conflicting and superseded ballots are rejected.
     /// Older bindings may be discarded because their ballots can never be reused.
     /// The caller must first validate a phase-1 quorum and choose its safe value.
-    pub fn bind(&mut self, ballot: u64, value: [u8; 32]) -> Result<BoundProposal> {
+    fn bind(&mut self, ballot: u64, value: [u8; 32]) -> Result<BoundProposal> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (last, bound) = Self::read(&tx, self.domain, self.proposer)?;
         ensure!(ballot != 0 && ballot == last, "ballot is not current");
