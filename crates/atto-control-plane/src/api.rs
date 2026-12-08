@@ -917,6 +917,27 @@ mod tests {
         assert_eq!(state.ledger.list_audit(None, 10).unwrap().events.len(), 1);
     }
 
+    #[tokio::test]
+    async fn reconciliation_capacity_rejects_before_lookup_and_releases_slot() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let state = AppState::new(
+            crate::runtime::RuntimeRegistry::default(),
+            crate::runtime::HttpRuntimeClient::new(std::time::Duration::from_secs(1)).unwrap(),
+            crate::ledger::OperationLedger::open_in_memory().unwrap(),
+        );
+        let app = router(state.clone(), std::sync::Arc::from("fixture-token"));
+        let all = state.reconciliation_slots.clone().try_acquire_many_owned(16).unwrap();
+        let request = || Request::builder().method("POST")
+            .uri(format!("/api/v2/operations/{}/reconcile", Uuid::new_v4()))
+            .header("authorization", "Bearer fixture-token")
+            .body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(request()).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(all);
+        assert_eq!(app.oneshot(request()).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(state.reconciliation_slots.available_permits(), 16);
+    }
+
     #[test]
     fn protocol_version_mismatch_is_rejected_before_runtime_dispatch() {
         assert!(validate_api_version(API_VERSION + 1).is_err());
