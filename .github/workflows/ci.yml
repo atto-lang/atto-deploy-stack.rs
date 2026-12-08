@@ -42,6 +42,8 @@ jobs:
           python3 -O formal/verify_reconciliation_sqlite.py
           python3 formal/verify_concurrent_settlement.py
           python3 -O formal/verify_concurrent_settlement.py
+          python3 formal/verify_scale_audit_sqlite.py
+          python3 -O formal/verify_scale_audit_sqlite.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
