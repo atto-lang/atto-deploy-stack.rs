@@ -2,7 +2,7 @@
 //! No valid-snapshot rollback or cloned-database resistance is claimed.
 //! Only authenticated, globally unique ballots may reach this layer.
 use crate::quorum_acceptor::{Accepted, Acceptor, Reject};
-use crate::phase_one::{Membership, Promise, SignedPromise, SignedPrepare};
+use crate::phase_one::{Membership, Promise, SignedPromise, SignedPrepare, SignedAccept, SignedReceipt};
 use ring::signature::Ed25519KeyPair;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -160,9 +160,24 @@ impl DurableAcceptor {
         }))
     }
 
-    /// Trusted transport boundary: authenticate the proposer and its phase-two
-    /// message before entry. This is not a phase-two certificate validator.
-    pub fn accept(&mut self, domain: [u8; 16], roster: [u8; 32], ballot: u64, value: [u8; 32]) -> Result<std::result::Result<Acceptor, Reject>> {
+    /// Authenticate before mutation, and sign only the committed accepted value.
+    /// Assumes non-Byzantine enrolled proposers with intact durable bindings.
+    pub fn accept(&mut self, membership: &Membership, signer: &Ed25519KeyPair, request: &SignedAccept) -> Result<std::result::Result<SignedReceipt, Reject>> {
+        ensure!(membership.domain() == self.domain && membership.fingerprint() == self.roster, "accept membership mismatch");
+        ensure!(membership.matches_signer(&self.identity, signer), "signing key mismatch");
+        ensure!(membership.verify_accept(request), "unauthenticated accept request");
+        match self.accept_committed(request.domain, request.roster, request.ballot, request.value)? {
+            Ok(state) => {
+                let accepted = state.accepted().context("committed accept missing value")?;
+                ensure!(accepted.ballot == request.ballot && accepted.value == request.value, "committed accept mismatch");
+                Ok(Ok(membership.sign_receipt(self.identity, accepted, signer)
+                    .map_err(|e| anyhow::anyhow!("receipt signature rejected: {e:?}"))?))
+            }
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    fn accept_committed(&mut self, domain: [u8; 16], roster: [u8; 32], ballot: u64, value: [u8; 32]) -> Result<std::result::Result<Acceptor, Reject>> {
         self.check_scope(domain, roster, ballot)?;
         self.apply(|a| a.accept(ballot, value))
     }
@@ -238,11 +253,11 @@ mod tests {
         std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("acceptor.sqlite");
         let mut a = DurableAcceptor::provision(&path, &membership(), [1; 16]).unwrap();
-        a.accept([9;16], scope(), u64::MAX, [9; 32]).unwrap().unwrap();
+        a.accept_committed([9;16], scope(), u64::MAX, [9; 32]).unwrap().unwrap();
         drop(a);
         let mut b = DurableAcceptor::open(&path, &membership(), [1; 16]).unwrap();
         assert_eq!(b.prepare_committed([9;16], scope(), 65537).unwrap(), Err(Reject::StaleBallot));
-        assert_eq!(b.accept([9;16], scope(), u64::MAX, [8; 32]).unwrap(), Err(Reject::ConflictingValue));
+        assert_eq!(b.accept_committed([9;16], scope(), u64::MAX, [8; 32]).unwrap(), Err(Reject::ConflictingValue));
         assert_eq!(b.prepare_committed([9;16], scope(), u64::MAX).unwrap().unwrap().accepted.unwrap().value, [9; 32]);
     }
 
@@ -270,7 +285,7 @@ mod tests {
         assert_eq!(p.member, [1;16]);
         assert_eq!(p.ballot, 65537);
         assert_eq!(p.accepted, None);
-        a.accept([9;16], scope(), 65537, [7;32]).unwrap().unwrap();
+        a.accept_committed([9;16], scope(), 65537, [7;32]).unwrap().unwrap();
         drop(a);
         assert!(DurableAcceptor::open(&path, &wrong, [1;16]).is_err());
         let mut a = DurableAcceptor::open(&path, &m, [1;16]).unwrap();
@@ -309,14 +324,49 @@ mod tests {
     }
 
     #[test]
+    fn signed_phase_two_requires_committed_binding_and_valid_keys() {
+        use crate::{ballot_allocator::BallotAllocator, phase_one::{test_key, test_proposer_key}};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
+        let m = membership();
+        let mut proposer = BallotAllocator::provision(&dir.path().join("proposer.sqlite"), &m, 1).unwrap();
+        let key = test_proposer_key(1);
+        let mut a = DurableAcceptor::provision(&dir.path().join("a.sqlite"), &m, [1;16]).unwrap();
+        let mut b = DurableAcceptor::provision(&dir.path().join("b.sqlite"), &m, [2;16]).unwrap();
+        let prepare = proposer.allocate_prepare(&m, &key, 0).unwrap();
+        let replies = [a.prepare(&m, &test_key(1), &prepare).unwrap().unwrap(),
+                       b.prepare(&m, &test_key(2), &prepare).unwrap().unwrap()];
+        let bound = proposer.bind_from_quorum(&m, prepare.ballot, [9;32], &replies).unwrap();
+        assert!(m.sign_accept(&bound, &test_proposer_key(2)).is_err());
+        let request = m.sign_accept(&bound, &key).unwrap();
+        let mut bad = request;
+        bad.value[0] ^= 1;
+        assert!(a.accept(&m, &test_key(1), &bad).is_err());
+        assert!(a.accept(&m, &test_key(2), &request).is_err());
+        let receipt = a.accept(&m, &test_key(1), &request).unwrap().unwrap();
+        assert!(m.verify_receipt(&receipt));
+        assert_eq!(receipt.value, [9;32]);
+        assert_eq!(a.accept(&m, &test_key(1), &request).unwrap().unwrap(), receipt);
+        let mut altered = receipt;
+        altered.value[0] ^= 1;
+        assert!(!m.verify_receipt(&altered));
+        drop(a);
+        let mut a = DurableAcceptor::open(&dir.path().join("a.sqlite"), &m, [1;16]).unwrap();
+        assert_eq!(a.accept(&m, &test_key(1), &request).unwrap().unwrap(), receipt);
+        let newer = proposer.allocate_prepare(&m, &key, 0).unwrap();
+        a.prepare(&m, &test_key(1), &newer).unwrap().unwrap();
+        assert_eq!(a.accept(&m, &test_key(1), &request).unwrap(), Err(Reject::StaleBallot));
+    }
+
+    #[test]
     fn independent_connections_cannot_accept_conflicting_same_ballot() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("acceptor.sqlite");
         let mut a = DurableAcceptor::provision(&path, &membership(), [1; 16]).unwrap();
         let mut b = DurableAcceptor::open(&path, &membership(), [1; 16]).unwrap();
-        a.accept([9;16], scope(), 65540, [1; 32]).unwrap().unwrap();
-        assert_eq!(b.accept([9;16], scope(), 65540, [2; 32]).unwrap(), Err(Reject::ConflictingValue));
-        assert_eq!(b.accept([9;16], scope(), 65539, [1; 32]).unwrap(), Err(Reject::StaleBallot));
+        a.accept_committed([9;16], scope(), 65540, [1; 32]).unwrap().unwrap();
+        assert_eq!(b.accept_committed([9;16], scope(), 65540, [2; 32]).unwrap(), Err(Reject::ConflictingValue));
+        assert_eq!(b.accept_committed([9;16], scope(), 65539, [1; 32]).unwrap(), Err(Reject::StaleBallot));
     }
 }
