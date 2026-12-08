@@ -9,3 +9,7 @@ Authenticated POST /api/v2/operations/{operation_id}/recover reads the original 
 ## Logical runtime journal reference
 
 The isolated public-origin Rust reference in verification/runtime-receipt-journal uses one logical group, a durable SQLite WAL/FULL journal and big-endian 8-byte u64 generation storage. Logical state, immutable command receipt, and audit marker publish atomically. Ordinary mutation rejects an obsolete boot; explicitly authenticated read-only historical lookup can return the old matching receipt. The prevalidated authentication flag does not implement credentials, tenant authorization, a network endpoint, real actor creation, or receipt interoperability with the production wire protocol. No automatic retries enabled. Transitive dependencies unlocked; full workspace qualification outstanding.
+
+## Retirement watermark reference
+
+The independent single-slot model compacts receipt history only after trusted authenticated acknowledgement of the exact stopped high-water epoch. The durable high and retirement floor survive deletion, are full u64, and never regress; expired keys return a distinct non-execution admission result, not proof that the original effect did not happen. Audit history remains retained, and live or unacknowledged slots cannot compact. External acknowledgement provenance, boot/tenant scope, durable producer low-water coordination, global resource bounds, and physical effects remain unimplemented. Do not enable production receipt garbage collection based solely on this reference.

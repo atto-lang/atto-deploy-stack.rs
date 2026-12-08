@@ -66,6 +66,8 @@ jobs:
           python3 formal/verify_runtime_dedup.py
           python3 formal/verify_slot_reconcile.py
           node formal/verify_multislot_capacity.mjs
+          python3 formal/verify_retention.py
+          python3 -O formal/verify_retention.py
           clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=admit -O2 formal/runtime_dedup_admission.c -o /tmp/runtime-dedup.wasm
           node formal/verify_runtime_dedup_wasm.mjs /tmp/runtime-dedup.wasm
           node formal/verify_atomic_ownership_batch.mjs
