@@ -757,6 +757,26 @@ async fn get_operation(
     })
 }
 
+async fn get_operation_by_key(
+    State(state): State<AppState>,
+    Path(key): Path<Uuid>,
+) -> Result<Json<OperationRecord>, ApiError> {
+    validate_idempotency_key(key).map_err(|e| bad_request(e.to_string()))?;
+    let ledger = state.ledger.clone();
+    let result = tokio::task::spawn_blocking(move || ledger.get_operation_by_key(key))
+        .await
+        .map_err(ledger_failure)?
+        .map_err(ledger_failure)?;
+    result.map(Json).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "unknown_operation",
+            "unknown idempotency key",
+            false,
+        )
+    })
+}
+
 async fn list_audit_events(
     State(state): State<AppState>,
     Query(query): Query<AuditEventsQuery>,
@@ -791,6 +811,7 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
             post(restart_actor),
         )
         .route("/operations/{operation_id}", get(get_operation))
+        .route("/operations/by-key/{key}", get(get_operation_by_key))
         .route("/audit/events", get(list_audit_events))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::map_response(harden_api_response))
@@ -808,6 +829,57 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn operation_lookup_by_key_is_authenticated_and_read_only() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let ledger = crate::ledger::OperationLedger::open_in_memory().unwrap();
+        let key = Uuid::new_v4();
+        let (record, _) = ledger
+            .record_intent(&OperationIntent {
+                idempotency_key: key,
+                kind: "scale_group".into(),
+                target: "fixture".into(),
+                principal: "shared-token:local-operator".into(),
+                request_fingerprint: "fixture".into(),
+                safe_summary: "fixture".into(),
+                correlation_id: None,
+            })
+            .unwrap();
+        let state = AppState::new(
+            crate::runtime::RuntimeRegistry::default(),
+            crate::runtime::HttpRuntimeClient::new(std::time::Duration::from_secs(1)).unwrap(),
+            ledger,
+        );
+        let app = router(state.clone(), std::sync::Arc::from("fixture-token"));
+        for (lookup, authenticated, status) in [
+            (key, false, StatusCode::UNAUTHORIZED),
+            (Uuid::nil(), true, StatusCode::BAD_REQUEST),
+            (Uuid::new_v4(), true, StatusCode::NOT_FOUND),
+            (key, true, StatusCode::OK),
+        ] {
+            let mut request = Request::builder().uri(format!("/api/v2/operations/by-key/{lookup}"));
+            if authenticated {
+                request = request.header("authorization", "Bearer fixture-token");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            if status == StatusCode::OK {
+                let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let decoded: OperationRecord = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(decoded, record);
+            }
+        }
+        assert_eq!(state.ledger.list_audit(None, 10).unwrap().events.len(), 1);
+    }
 
     #[test]
     fn protocol_version_mismatch_is_rejected_before_runtime_dispatch() {
