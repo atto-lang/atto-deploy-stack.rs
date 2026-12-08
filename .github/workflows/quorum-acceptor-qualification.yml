@@ -38,8 +38,15 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           git rev-parse HEAD 'HEAD^{tree}'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Record resolved native toolchain and dependency lock
+        run: |
+          set -euo pipefail
+          rustc --version --verbose
+          cargo --version
+          cargo generate-lockfile
+          sha256sum Cargo.lock
       - name: Native control-plane library compile and tests (first material gate)
-        run: cargo test -p atto-control-plane --lib -- --nocapture
+        run: cargo test --locked -p atto-control-plane --lib -- --nocapture
       - run: python3 formal/durable_quorum_v9_reference.py
       - run: python3 formal/verify_scoped_acceptor_v21.py
       - run: node formal/verify_scoped_acceptor_v21.mjs
