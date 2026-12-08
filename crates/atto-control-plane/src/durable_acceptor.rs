@@ -346,6 +346,16 @@ mod tests {
         let receipt = a.accept(&m, &test_key(1), &request).unwrap().unwrap();
         assert!(m.verify_receipt(&receipt));
         assert_eq!(receipt.value, [9;32]);
+        let second = b.accept(&m, &test_key(2), &request).unwrap().unwrap();
+        assert!(m.verify_decision(request.ballot, request.value, &[receipt, second]).is_ok());
+        assert!(m.verify_decision(request.ballot, request.value, &[second, receipt]).is_ok());
+        assert!(m.verify_decision(request.ballot, request.value, &[receipt]).is_err());
+        assert!(m.verify_decision(request.ballot, request.value, &[receipt, receipt]).is_err());
+        assert!(m.verify_decision(request.ballot + 65536, request.value, &[receipt, second]).is_err());
+        assert!(m.verify_decision(request.ballot, [0;32], &[receipt, second]).is_err());
+        let mut forged = second;
+        forged.signature[0] ^= 1;
+        assert!(m.verify_decision(request.ballot, request.value, &[receipt, forged]).is_err());
         assert_eq!(a.accept(&m, &test_key(1), &request).unwrap().unwrap(), receipt);
         let mut altered = receipt;
         altered.value[0] ^= 1;
