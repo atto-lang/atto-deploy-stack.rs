@@ -83,4 +83,6 @@ jobs:
       - run: python3 formal/verify_inductive_models.py
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --all-targets
+      - run: cargo test --manifest-path verification/runtime-receipt-journal/Cargo.toml
+      - run: cargo test --manifest-path verification/runtime-receipt-journal/Cargo.toml --release
       - run: cargo clippy --workspace --all-targets -- -D warnings
