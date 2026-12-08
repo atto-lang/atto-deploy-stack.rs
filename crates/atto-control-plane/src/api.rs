@@ -567,15 +567,22 @@ async fn scale_group(
     if duplicate {
         return replay_mutation(&operation).map(Json);
     }
-    match state.runtime.scale_group(&process, &group, &request).await {
+    send_scale_intent(&state, &process, &group, &request, operation).await
+}
+
+async fn send_scale_intent(
+    state: &AppState, process: &RuntimeTarget, group: &str,
+    request: &ScaleGroupRequest, operation: OperationRecord,
+) -> Result<Json<OperationAccepted>, ApiError> {
+    match state.runtime.scale_group(process, group, request).await {
         Ok(accepted) => {
-            let receipt = record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+            let receipt = record_runtime_acceptance(state, operation.operation_id, &accepted).await?;
             Ok(Json(receipt))
         }
         Err(error) => {
             if let Some(status) = is_definitive_runtime_rejection(&error) {
                 record_runtime_rejection(
-                    &state,
+                    state,
                     operation.operation_id,
                     status,
                     "Runtime definitively rejected the scale request",
@@ -583,7 +590,7 @@ async fn scale_group(
                 .await?;
             } else {
                 record_dispatch_unknown(
-                    &state,
+                    state,
                     operation.operation_id,
                     "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
                 )
@@ -1021,7 +1028,17 @@ async fn dispatch_desired_scale(
         ApiError::new(StatusCode::CONFLICT, "reservation_fence_failed",
             "reserved runtime generation no longer matches observation", false)
     })?;
-    scale_group(State(state), Path((process_id, group)), Json(ticket.request)).await
+    let ledger = state.ledger.clone();
+    let claim_group = group.clone();
+    let key = ticket.request.idempotency_key;
+    let revision = ticket.revision;
+    let (request, operation, duplicate) = tokio::task::spawn_blocking(move || {
+        ledger.record_reserved_scale_intent(process_id, &claim_group, key, revision, &snapshot)
+    }).await.map_err(ledger_failure)?.map_err(desired_failure)?;
+    if duplicate {
+        return replay_mutation(&operation).map(Json);
+    }
+    send_scale_intent(&state, &process, &group, &request, operation).await
 }
 
 /// Settle the exact durable reservation using a new server-fetched snapshot.

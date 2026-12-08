@@ -301,6 +301,20 @@ impl OperationLedger {
         &self,
         intent: &OperationIntent,
     ) -> anyhow::Result<(OperationRecord, bool)> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::record_intent_in_transaction(&tx, intent)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn record_intent_in_transaction(
+        tx: &Transaction<'_>,
+        intent: &OperationIntent,
+    ) -> anyhow::Result<(OperationRecord, bool)> {
+        if intent.idempotency_key.is_nil() {
+            bail!("idempotency key must not be nil");
+        }
         validate_field("kind", &intent.kind, 128)?;
         validate_field("target", &intent.target, 512)?;
         validate_field("principal", &intent.principal, 256)?;
@@ -310,8 +324,6 @@ impl OperationLedger {
             validate_field("correlation ID", value, 128)?;
         }
 
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<OperationRecord> = tx
             .query_row(
                 "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
@@ -331,7 +343,6 @@ impl OperationLedger {
             {
                 bail!("idempotency key was already used for a different command");
             }
-            tx.commit()?;
             return Ok((record, true));
         }
 
@@ -353,7 +364,7 @@ impl OperationLedger {
             ],
         )?;
         insert_event(
-            &tx,
+            tx,
             Some(operation_id),
             &intent.principal,
             "operation.intent",
@@ -365,7 +376,6 @@ impl OperationLedger {
             &intent.safe_summary,
             now,
         )?;
-        tx.commit()?;
 
         Ok((
             OperationRecord {
@@ -385,6 +395,64 @@ impl OperationLedger {
             },
             false,
         ))
+    }
+
+    /// Records a legal state transition and its audit event in one transaction.
+    pub fn transition(
+        &self,
+        operation_id: Uuid,
+        next: OperationStatus,
+        decision: &str,
+        reason_code: Option<&str>,
+        safe_summary: &str,
+    ) -> anyhow::Result<OperationRecord> {
+        validate_field("decision", decision, 64)?;
+        if let Some(code) = reason_code {
+            validate_field("reason code", code, 128)?;
+        }
+        validate_summary(safe_summary)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load_operation(&tx, operation_id)?
+            .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
+        if !current.status.allows(&next) {
+            bail!(
+                "illegal operation transition: {} -> {}",
+                current.status.as_str(),
+                next.as_str()
+            );
+        }
+        let now = now_ms()?;
+        tx.execute(
+            "UPDATE operations SET status=?1,updated_at_unix_ms=?2,failure_code=?3
+             WHERE operation_id=?4",
+            params![
+                next.as_str(),
+                now as i64,
+                reason_code,
+                operation_id.to_string()
+            ],
+        )?;
+        insert_event(
+            &tx,
+            Some(operation_id),
+            &current.principal,
+            "operation.transition",
+            &current.target,
+            decision,
+            reason_code,
+            None,
+            None,
+            safe_summary,
+            now,
+        )?;
+        tx.commit()?;
+
+        let mut updated = current;
+        updated.status = next;
+        updated.updated_at_unix_ms = now;
+        updated.failure_code = reason_code.map(str::to_owned);
+        Ok(updated)
     }
 
     /// Atomically stores the runtime operation receipt and the accepted transition.
