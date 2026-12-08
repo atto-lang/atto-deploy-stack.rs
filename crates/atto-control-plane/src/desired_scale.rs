@@ -80,7 +80,10 @@ fn load(connection: &Connection, process: Uuid, group: &str) -> Result<Option<De
                     && ticket.request.api_version == API_VERSION
                     && !ticket.request.idempotency_key.is_nil()
                     && !ticket.request.expected_process_generation.is_nil()
-                    && ticket.request.expected_generation > 0,
+                    && ticket.request.expected_generation > 0
+                    && ticket.request.expected_generation < u64::MAX
+                    && (ticket.revision != revision
+                        || ticket.request.desired_replicas == replicas),
                 "invalid stored reservation"
             );
             validate_replica_count(ticket.request.desired_replicas)?;
@@ -319,6 +322,41 @@ mod tests {
             }],
             accounting_consistent: true,
         }
+    }
+
+    #[test]
+    fn corrupt_current_revision_ticket_fails_closed() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        let observed = snapshot(process, Uuid::new_v4());
+        ledger.set_desired_scale(process, "workers", 0, 2).unwrap();
+        let Decision::Reserved(mut ticket) = ledger
+            .reserve_desired_scale(process, "workers", &observed)
+            .unwrap()
+        else {
+            panic!("missing reservation");
+        };
+        ticket.request.desired_replicas = 3;
+        {
+            let connection = ledger.lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE desired_scale_v1 SET pending_json=?1
+                     WHERE process_id=?2 AND group_name=?3",
+                    params![
+                        serde_json::to_string(&ticket).unwrap(),
+                        process.to_string(),
+                        "workers"
+                    ],
+                )
+                .unwrap();
+        }
+        assert!(ledger.desired_scale(process, "workers").is_err());
+        assert!(
+            ledger
+                .reserve_desired_scale(process, "workers", &observed)
+                .is_err()
+        );
     }
 
     #[test]
