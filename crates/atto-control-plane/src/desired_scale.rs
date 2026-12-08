@@ -186,13 +186,14 @@ impl OperationLedger {
             }
         }
         let next = revision.checked_add(1).context("desired revision exhausted")?;
-        tx.execute(
+        let changed = tx.execute(
             "INSERT INTO desired_scale_v1(process_id,group_name,revision,replicas)
              VALUES(?1,?2,?3,?4)
              ON CONFLICT(process_id,group_name) DO UPDATE SET
              revision=excluded.revision, replicas=excluded.replicas",
             params![process.to_string(), group, next, replicas],
         )?;
+        ensure!(changed == 1, "desired revision publication conflict");
         let row = load(&tx, process, group)?.context("desired row missing")?;
         super::insert_event(
             &tx,
@@ -393,6 +394,30 @@ mod tests {
             }],
             accounting_consistent: true,
         }
+    }
+
+    #[test]
+    fn audit_failure_rolls_back_desired_revision() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        ledger.set_desired_scale(process, "workers", 0, 2).unwrap();
+        {
+            let connection = ledger.lock().unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_desired_audit BEFORE INSERT ON audit_events
+                     WHEN NEW.action = 'desired_scale.set'
+                     BEGIN SELECT RAISE(ABORT, 'audit fixture failure'); END;",
+                )
+                .unwrap();
+        }
+        assert!(ledger.set_desired_scale(process, "workers", 1, 3).is_err());
+        assert!(ledger.set_desired_scale(process, "another", 0, 1).is_err());
+        let row = ledger.desired_scale(process, "workers").unwrap().unwrap();
+        assert_eq!(row.revision, 1);
+        assert_eq!(row.replicas, 2);
+        assert!(ledger.desired_scale(process, "another").unwrap().is_none());
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 1);
     }
 
     #[test]

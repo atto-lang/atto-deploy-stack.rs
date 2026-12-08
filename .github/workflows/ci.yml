@@ -31,6 +31,7 @@ jobs:
       - run: python3 formal/verify_scale_sqlite.py
       - run: python3 formal/verify_scale_crash.py
       - run: node formal/verify_atomic_ownership_batch.mjs
+      - run: python3 formal/verify_desired_capacity.py
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --all-targets
       - run: cargo clippy --workspace --all-targets -- -D warnings
