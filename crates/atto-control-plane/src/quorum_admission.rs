@@ -77,7 +77,8 @@ impl Drop for Permit {
 }
 
 /// Non-cloneable owned socket and its quota permit. No raw stream extraction.
-/// Drop order closes the socket before releasing the permit.
+/// The permit bounds admitted work; kernel socket lifetime and pending accepts
+/// are separate resource limits, including during cancellation.
 pub struct AdmittedStream {
     stream: TcpStream,
     permit: Permit,
