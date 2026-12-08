@@ -12,6 +12,8 @@ MODELS = {
     'RuntimeDedup.smt2': ['unsat'] * 8 + ['sat'] * 3,
     'SlotReconcile.smt2': ['unsat'] * 7 + ['sat'] * 3,
     'RetirementWatermark.smt2': ['unsat'] * 8 + ['sat'] * 3,
+    'MultiSlotCapacity.smt2': ['unsat'] * 8 + ['sat'] * 4,
+    'MultiProvider.smt2': ['unsat'] * 9 + ['sat'] * 4,
 }
 
 
