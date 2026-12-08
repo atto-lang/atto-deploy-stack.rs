@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify runtime response classification model
+        run: python3 formal/verify_runtime_response.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

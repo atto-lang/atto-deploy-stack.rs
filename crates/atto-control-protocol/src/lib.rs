@@ -6,11 +6,14 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const API_VERSION: u16 = 1;
+pub const API_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(transparent)]
 pub struct ProcessId(pub Uuid);
+
+/// Random UUID generated once per process start and never reused across restarts.
+pub type ProcessGeneration = Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct ActorRef {
@@ -113,6 +116,8 @@ pub struct ProcessCpu {
 pub struct ProcessSnapshot {
     pub api_version: u16,
     pub process_id: ProcessId,
+    /// New random value on every process start; invalidates stale control requests.
+    pub process_generation: ProcessGeneration,
     pub runtime_version: String,
     pub sampled_at_unix_ms: u64,
     pub uptime_ms: u64,
@@ -131,6 +136,9 @@ pub struct ProcessSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ActorPage {
     pub api_version: u16,
+    /// Process identity prevents a misrouted adapter response from being attributed to another process.
+    pub process_id: ProcessId,
+    pub process_generation: ProcessGeneration,
     pub sampled_at_unix_ms: u64,
     pub actors: Vec<ActorSnapshot>,
     pub next_cursor: Option<String>,
@@ -143,7 +151,11 @@ pub struct ScaleGroupRequest {
     pub desired_replicas: u32,
     /// Optimistic concurrency guard against scaling from a stale console view.
     pub expected_generation: u64,
-    /// Runtime deduplicates retries with the same key.
+    /// Must match the current runtime process boot generation.
+    pub expected_process_generation: ProcessGeneration,
+    /// Runtime durably records the operation receipt before side effects.
+    /// Same-key/same-command retries return that original receipt; same-key
+    /// requests with a different command are rejected without side effects.
     pub idempotency_key: Uuid,
 }
 
@@ -157,6 +169,11 @@ pub struct DeployRequest {
     pub replicas: u32,
     pub state_model: GroupStateModel,
     pub memory_limit_bytes_per_actor: Option<u64>,
+    /// Must match the current runtime process boot generation.
+    pub expected_process_generation: ProcessGeneration,
+    /// Runtime durably records the operation receipt before side effects.
+    /// Same-key/same-command retries return that original receipt; same-key
+    /// requests with a different command are rejected without side effects.
     pub idempotency_key: Uuid,
 }
 
@@ -165,10 +182,18 @@ pub struct RestartActorRequest {
     pub api_version: u16,
     pub actor: ActorRef,
     pub reason: String,
+    /// Must match the current runtime process boot generation.
+    pub expected_process_generation: ProcessGeneration,
+    /// Runtime durably records the operation receipt before side effects.
+    /// Same-key/same-command retries return that original receipt; same-key
+    /// requests with a different command are rejected without side effects.
     pub idempotency_key: Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Durable runtime-side operation receipt. The runtime must persist this
+/// receipt before acknowledging admission and return the same identity and
+/// acceptance time for every retry of the original idempotency key.
 pub struct OperationAccepted {
     pub api_version: u16,
     pub operation_id: Uuid,
@@ -191,6 +216,12 @@ pub enum ProtocolError {
     InvalidResourceName,
     #[error("replica count must be between 1 and 100000")]
     InvalidReplicaCount,
+    #[error("idempotency key must not be the nil UUID")]
+    InvalidIdempotencyKey,
+    #[error("memory limit must be greater than zero")]
+    InvalidMemoryLimit,
+    #[error("process generation must not be the nil UUID")]
+    InvalidProcessGeneration,
 }
 
 pub fn validate_api_version(version: u16) -> Result<(), ProtocolError> {
@@ -204,6 +235,8 @@ pub fn validate_api_version(version: u16) -> Result<(), ProtocolError> {
 /// Keep path segments unambiguous and safe for runtime endpoint routing.
 pub fn validate_resource_name(value: &str) -> Result<(), ProtocolError> {
     if value.is_empty()
+        || value == "."
+        || value == ".."
         || value.len() > 128
         || !value
             .bytes()
@@ -222,6 +255,30 @@ pub fn validate_replica_count(replicas: u32) -> Result<(), ProtocolError> {
     }
 }
 
+pub fn validate_idempotency_key(key: Uuid) -> Result<(), ProtocolError> {
+    if key.is_nil() {
+        Err(ProtocolError::InvalidIdempotencyKey)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn validate_memory_limit(limit: Option<u64>) -> Result<(), ProtocolError> {
+    if limit == Some(0) {
+        Err(ProtocolError::InvalidMemoryLimit)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn validate_process_generation(generation: ProcessGeneration) -> Result<(), ProtocolError> {
+    if generation.is_nil() {
+        Err(ProtocolError::InvalidProcessGeneration)
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,7 +289,8 @@ mod tests {
             api_version: API_VERSION,
             desired_replicas: 12,
             expected_generation: 7,
-            idempotency_key: Uuid::nil(),
+            expected_process_generation: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4(),
         };
         let encoded = serde_json::to_string(&value).unwrap();
         let decoded: ScaleGroupRequest = serde_json::from_str(&encoded).unwrap();
@@ -251,6 +309,8 @@ mod tests {
     fn resource_names_cannot_inject_path_segments() {
         assert!(validate_resource_name("http-workers.v2").is_ok());
         assert!(validate_resource_name("../admin").is_err());
+        assert!(validate_resource_name(".").is_err());
+        assert!(validate_resource_name("..").is_err());
         assert!(validate_resource_name("group/name").is_err());
         assert!(validate_resource_name("").is_err());
     }
@@ -261,5 +321,24 @@ mod tests {
         assert!(validate_replica_count(100_000).is_ok());
         assert!(validate_replica_count(0).is_err());
         assert!(validate_replica_count(100_001).is_err());
+    }
+
+    #[test]
+    fn rejects_nil_idempotency_keys() {
+        assert!(validate_idempotency_key(Uuid::nil()).is_err());
+        assert!(validate_idempotency_key(Uuid::new_v4()).is_ok());
+    }
+
+    #[test]
+    fn rejects_zero_memory_limits() {
+        assert!(validate_memory_limit(Some(0)).is_err());
+        assert!(validate_memory_limit(Some(1)).is_ok());
+        assert!(validate_memory_limit(None).is_ok());
+    }
+
+    #[test]
+    fn process_generation_is_required_and_cannot_be_reused_as_nil() {
+        assert!(validate_process_generation(Uuid::nil()).is_err());
+        assert!(validate_process_generation(Uuid::new_v4()).is_ok());
     }
 }
