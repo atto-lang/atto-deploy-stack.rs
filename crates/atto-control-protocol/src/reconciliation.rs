@@ -90,6 +90,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wire_observation_requires_canonical_unsigned_decimal_and_exact_identity() {
+        let identity = ReceiptIdentity {
+            process_id: Uuid::new_v4(),
+            process_generation: Uuid::new_v4(),
+            runtime_operation_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4(),
+        };
+        for (value, expected) in [
+            ("0", None), ("1", Some(1)), ("01", None), ("+1", None),
+            (" 1", None), ("1\n", None), ("-1", None), ("1e3", None),
+            ("9007199254740993", Some(9007199254740993)),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("18446744073709551616", None), ("", None), ("١", None),
+        ] {
+            let response = ObservationResponse {
+                api_version: crate::API_VERSION,
+                identity,
+                sequence: value.to_owned(),
+                progress: Progress::Running,
+            };
+            assert_eq!(response.validate(identity).map(|report| report.sequence), expected);
+        }
+        let mut response = ObservationResponse {
+            api_version: crate::API_VERSION,
+            identity,
+            sequence: "1".to_owned(),
+            progress: Progress::Converged,
+        };
+        assert!(response.clone().validate(identity).is_some());
+        response.identity.process_generation = Uuid::new_v4();
+        assert!(response.clone().validate(identity).is_none());
+        response.identity = identity;
+        response.api_version += 1;
+        assert!(response.clone().validate(identity).is_none());
+        response.api_version = crate::API_VERSION;
+        response.progress = Progress::Pending;
+        assert!(response.validate(identity).is_none());
+    }
+
+    #[test]
     fn exact_receipt_and_monotonic_sequence_are_required() {
         let identity = ReceiptIdentity {
             process_id: Uuid::new_v4(),
