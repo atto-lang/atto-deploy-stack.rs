@@ -52,6 +52,11 @@ jobs:
       - run: python3 formal/verify_multiprovider_sqlite.py
       - run: python3 formal/verify_membership_union.py
       - run: python3 formal/verify_membership_sqlite.py
+      - name: Compile and compare membership-fence Wasm reference
+        run: |
+          clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=step -O2 formal/membership_admission.c -o /tmp/membership.wasm
+          python3 formal/membership_corpus.py > /tmp/membership.jsonl
+          node formal/verify_membership_wasm.mjs /tmp/membership.wasm /tmp/membership.jsonl
       - name: Compile and execute standalone Wasm admission reference
         run: |
           clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=admit -O2 formal/runtime_dedup_admission.c -o /tmp/runtime-dedup.wasm
