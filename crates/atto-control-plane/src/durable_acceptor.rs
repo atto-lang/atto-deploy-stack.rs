@@ -125,6 +125,9 @@ impl DurableAcceptor {
             }),
             _ => anyhow::bail!("partial accepted value"),
         };
+        let valid_ballot = |b: u64| b >> 16 != 0 && b as u16 != 0;
+        ensure!(promised == 0 || valid_ballot(promised), "invalid stored promise");
+        ensure!(accepted.is_none_or(|a| valid_ballot(a.ballot)), "invalid stored accepted ballot");
         Acceptor::restore(promised, accepted).map_err(|e| anyhow::anyhow!("invalid persisted state: {e:?}"))
     }
 
@@ -190,7 +193,6 @@ mod tests {
     fn unsafe_paths_fail_closed() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("acceptor.sqlite");
         let orphan = dir.path().join("acceptor.sqlite-wal");
@@ -257,6 +259,18 @@ mod tests {
         let p = a.prepare([9;16], scope(), 131073).unwrap().unwrap();
         assert_eq!(p.accepted.unwrap().value, [7;32]);
         assert_eq!(p.ballot, 131073);
+    }
+
+    #[test]
+    fn malformed_persisted_ballot_rejects_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
+        let path = dir.path().join("malformed.sqlite");
+        drop(DurableAcceptor::provision(&path, &membership(), [1;16]).unwrap());
+        let db = Connection::open(&path).unwrap();
+        db.execute("UPDATE quorum_acceptor SET promised=?1", params![&1u64.to_be_bytes()[..]]).unwrap();
+        drop(db);
+        assert!(DurableAcceptor::open(&path, &membership(), [1;16]).is_err());
     }
 
     #[test]
