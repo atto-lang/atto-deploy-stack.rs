@@ -271,6 +271,39 @@ impl Membership {
         })
     }
 
+    /// A historical decision certificate, not proof of current ownership.
+    /// Every receipt must attest the same ballot and value; no duplicate votes.
+    pub fn verify_decision(&self, ballot: u64, value: [u8; 32], receipts: &[SignedReceipt]) -> Result<(), QuorumReject> {
+        if ballot >> 16 == 0 || !self.contains_proposer(ballot as u16) {
+            return Err(QuorumReject::InvalidBallot);
+        }
+        if receipts.len() <= self.members.len() / 2 {
+            return Err(QuorumReject::InsufficientQuorum);
+        }
+        if receipts.len() > self.members.len() {
+            return Err(QuorumReject::DuplicateMember);
+        }
+        let mut seen = BTreeSet::new();
+        for receipt in receipts {
+            if receipt.domain != self.domain || receipt.roster != self.fingerprint() {
+                return Err(QuorumReject::WrongDomain);
+            }
+            if receipt.ballot != ballot {
+                return Err(QuorumReject::WrongBallot);
+            }
+            if receipt.value != value {
+                return Err(QuorumReject::ConflictingAccepted);
+            }
+            if !seen.insert(receipt.member) {
+                return Err(QuorumReject::DuplicateMember);
+            }
+            if !self.verify_receipt(receipt) {
+                return Err(QuorumReject::Unauthenticated);
+            }
+        }
+        Ok(())
+    }
+
     /// Verify every response with its enrolled public key, then select safely.
     pub fn select(
         &self,
