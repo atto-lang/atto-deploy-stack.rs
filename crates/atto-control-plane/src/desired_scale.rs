@@ -33,6 +33,8 @@ pub enum Decision {
 }
 
 pub const MAX_DESIRED_GROUPS: i64 = 4096;
+/// Limit metadata amplification by any one registered process.
+pub const MAX_DESIRED_GROUPS_PER_PROCESS: i64 = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesiredAdmissionError {
@@ -184,7 +186,12 @@ impl OperationLedger {
                 [],
                 |row| row.get(0),
             )?;
-            if count >= MAX_DESIRED_GROUPS {
+            let process_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM desired_scale_v1 WHERE process_id=?1",
+                [process.to_string()],
+                |row| row.get(0),
+            )?;
+            if count >= MAX_DESIRED_GROUPS || process_count >= MAX_DESIRED_GROUPS_PER_PROCESS {
                 return Err(DesiredAdmissionError::CapacityExhausted.into());
             }
         }
@@ -384,6 +391,22 @@ mod tests {
             }],
             accounting_consistent: true,
         }
+    }
+
+    #[test]
+    fn per_process_capacity_preserves_other_process_admission() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        for i in 0..MAX_DESIRED_GROUPS_PER_PROCESS {
+            ledger.set_desired_scale(first, &format!("group-{i}"), 0, 1).unwrap();
+        }
+        let error = ledger.set_desired_scale(first, "overflow", 0, 2).unwrap_err();
+        assert_eq!(error.downcast_ref::<DesiredAdmissionError>(),
+            Some(&DesiredAdmissionError::CapacityExhausted));
+        assert_eq!(ledger.set_desired_scale(first, "group-0", 1, 2).unwrap().revision, 2);
+        assert_eq!(ledger.set_desired_scale(second, "group-0", 0, 2).unwrap().revision, 1);
+        assert!(ledger.desired_scale(first, "overflow").unwrap().is_none());
     }
 
     #[test]
