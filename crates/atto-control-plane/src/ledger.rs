@@ -628,6 +628,22 @@ impl OperationLedger {
             .map_err(Into::into)
     }
 
+    /// Resolve a caller-held key even if the initial response was lost.
+    pub fn get_operation_by_key(&self, key: Uuid) -> anyhow::Result<Option<OperationRecord>> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
+                    status,created_at_unix_ms,updated_at_unix_ms,failure_code,
+                    runtime_operation_id,runtime_accepted_at_unix_ms,runtime_message
+             FROM operations WHERE idempotency_key=?1",
+                [key.to_string()],
+                row_to_operation,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Returns newest-first bounded audit events. The cursor is the last
     /// sequence returned; callers pass it as `before_sequence` for the next page.
     pub fn list_audit(
@@ -826,6 +842,34 @@ mod tests {
             safe_summary: "Set payments-workers desired replicas to 4".into(),
             correlation_id: Some("trace-test-1".into()),
         }
+    }
+
+    #[test]
+    fn key_lookup_is_read_only_and_survives_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("operations.sqlite");
+        let key = Uuid::new_v4();
+        let first = {
+            let ledger = OperationLedger::open(&path).unwrap();
+            assert!(ledger.get_operation_by_key(key).unwrap().is_none());
+            ledger.record_intent(&intent(key)).unwrap().0
+        };
+        let ledger = OperationLedger::open(&path).unwrap();
+        assert_eq!(
+            ledger.get_operation_by_key(key).unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            ledger.get_operation(first.operation_id).unwrap(),
+            Some(first)
+        );
+        assert!(
+            ledger
+                .get_operation_by_key(Uuid::new_v4())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 1);
     }
 
     #[test]

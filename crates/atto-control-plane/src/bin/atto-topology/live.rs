@@ -142,6 +142,7 @@ async fn body(mut response: Response) -> Result<Vec<u8>> {
 enum Command {
     Inspect(Uuid),
     Operation(Uuid),
+    OperationByKey(Uuid),
     Deploy(Uuid, DeployRequest),
     Scale(Uuid, String, ScaleGroupRequest),
     Restart(Uuid, RestartActorRequest),
@@ -155,6 +156,7 @@ fn parse(args: &[OsString]) -> Result<Command> {
     match strings.as_slice() {
         ["inspect", process] => Ok(Command::Inspect(id(process)?)),
         ["operation", operation] => Ok(Command::Operation(id(operation)?)),
+        ["operation-key", key] => Ok(Command::OperationByKey(id(key)?)),
         ["deploy", process, path] => {
             let request = decode(&read_bounded(Path::new(path))?)?;
             deploy_valid(&request)?;
@@ -171,7 +173,7 @@ fn parse(args: &[OsString]) -> Result<Command> {
             Ok(Command::Restart(id(process)?, request))
         }
         _ => bail!(
-            "usage: atto-topology validate|plan MANIFEST | inspect PROCESS | operation OPERATION | deploy PROCESS REQUEST | scale PROCESS GROUP REQUEST | restart PROCESS REQUEST"
+            "usage: atto-topology validate|plan MANIFEST | inspect PROCESS | operation OPERATION | operation-key KEY | deploy PROCESS REQUEST | scale PROCESS GROUP REQUEST | restart PROCESS REQUEST"
         ),
     }
 }
@@ -193,6 +195,7 @@ pub async fn run(args: &[OsString]) -> Result<()> {
     let (path, payload) = match &command {
         Command::Inspect(process) => (format!("api/v2/processes/{process}/snapshot"), None),
         Command::Operation(operation) => (format!("api/v2/operations/{operation}"), None),
+        Command::OperationByKey(key) => (format!("api/v2/operations/by-key/{key}"), None),
         Command::Deploy(process, request) => (
             format!("api/v2/processes/{process}/deployments"),
             Some(serde_json::to_value(request)?),
@@ -238,8 +241,20 @@ pub async fn run(args: &[OsString]) -> Result<()> {
             validate_process_generation(snapshot.process_generation)?;
             println!("{}", serde_json::to_string_pretty(&snapshot)?);
         }
-        Command::Operation(_) => {
-            let record: serde_json::Value = serde_json::from_slice(&data)?;
+        Command::Operation(operation) => {
+            let record: atto_control_plane::ledger::OperationRecord =
+                serde_json::from_slice(&data)?;
+            ensure!(
+                record.operation_id == operation,
+                "operation identity mismatch"
+            );
+            println!("{}", serde_json::to_string_pretty(&record)?);
+        }
+        Command::OperationByKey(key) => {
+            let record: atto_control_plane::ledger::OperationRecord =
+                serde_json::from_slice(&data)?;
+            ensure!(record.idempotency_key == key, "idempotency key mismatch");
+            ensure!(!record.operation_id.is_nil(), "nil operation identity");
             println!("{}", serde_json::to_string_pretty(&record)?);
         }
         _ => {
