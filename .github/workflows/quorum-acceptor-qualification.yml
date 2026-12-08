@@ -4,6 +4,9 @@ on:
     paths:
       - 'crates/atto-control-plane/src/*acceptor.rs'
       - 'crates/atto-control-plane/src/ballot_allocator.rs'
+      - 'crates/atto-control-plane/src/phase_one.rs'
+      - 'formal/verify_phase_two_v24.py'
+      - 'formal/verify_decision_v24.mjs'
       - 'crates/atto-control-plane/src/quorum_schema.sql'
       - 'formal/durable_quorum_v9_reference.py'
       - '.github/workflows/quorum-acceptor-qualification.yml'
@@ -44,3 +47,4 @@ jobs:
       - run: python3 formal/immutable_proposal_v11_reference.py
       - run: cargo test -p atto-control-plane --lib acceptor -- --nocapture
       - run: cargo test -p atto-control-plane --lib ballot_allocator -- --nocapture
+      - run: cargo test -p atto-control-plane --lib phase_one -- --nocapture
