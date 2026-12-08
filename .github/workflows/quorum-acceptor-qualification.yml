@@ -1,0 +1,34 @@
+name: Isolated durable acceptor qualification
+on:
+  pull_request:
+    paths:
+      - 'crates/atto-control-plane/src/*acceptor.rs'
+      - 'crates/atto-control-plane/src/ballot_allocator.rs'
+      - 'crates/atto-control-plane/src/quorum_schema.sql'
+      - 'formal/durable_quorum_v9_reference.py'
+      - '.github/workflows/quorum-acceptor-qualification.yml'
+permissions:
+  contents: read
+jobs:
+  acceptor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exact candidate checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git rev-parse HEAD 'HEAD^{tree}'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 formal/durable_quorum_v9_reference.py
+      - run: node formal/verify_async_quorum.mjs
+      - run: node formal/verify_async_quorum_durable.mjs
+      - run: python3 formal/durable_ballot_v10_reference.py
+      - run: node formal/immutable_proposal_v11.mjs
+      - run: python3 formal/immutable_proposal_v11_reference.py
+      - run: cargo test -p atto-control-plane --lib acceptor -- --nocapture
+      - run: cargo test -p atto-control-plane --lib ballot_allocator -- --nocapture
