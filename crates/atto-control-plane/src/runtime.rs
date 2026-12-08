@@ -138,17 +138,32 @@ impl HttpRuntimeClient {
     }
 }
 
-// Bound bytes before deserialization, including chunked or misleading responses.
-// A rejected/oversized body cannot establish that a mutation was not applied.
-const MAX_RUNTIME_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on bytes accumulated from a runtime response, including errors.
+const MAX_RUNTIME_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-fn append_response_chunk(body: &mut Vec<u8>, chunk: &[u8]) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        chunk.len() <= MAX_RUNTIME_RESPONSE_BYTES.saturating_sub(body.len()),
-        "runtime response exceeded byte limit"
-    );
+fn append_bounded(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> anyhow::Result<()> {
+    let remaining = limit
+        .checked_sub(body.len())
+        .ok_or_else(|| anyhow!("runtime response exceeds byte limit"))?;
+    if chunk.len() > remaining {
+        return Err(anyhow!("runtime response exceeds byte limit"));
+    }
     body.extend_from_slice(chunk);
     Ok(())
+}
+
+async fn read_bounded_response(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RUNTIME_RESPONSE_BYTES as u64)
+    {
+        return Err(anyhow!("runtime response exceeds byte limit"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("read runtime response")? {
+        append_bounded(&mut body, &chunk, MAX_RUNTIME_RESPONSE_BYTES)?;
+    }
+    Ok(body)
 }
 
 fn decode_runtime_error(status: reqwest::StatusCode, body: &[u8]) -> RuntimeHttpError {
@@ -174,23 +189,14 @@ fn decode_runtime_error(status: reqwest::StatusCode, body: &[u8]) -> RuntimeHttp
 }
 
 async fn decode_response<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
 ) -> anyhow::Result<T> {
     let status = response.status();
-    anyhow::ensure!(
-        response
-            .content_length()
-            .is_none_or(|length| length <= MAX_RUNTIME_RESPONSE_BYTES as u64),
-        "runtime response exceeded byte limit"
-    );
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("read runtime response")? {
-        append_response_chunk(&mut body, &chunk)?;
-    }
+    let body = read_bounded_response(response).await?;
     if !status.is_success() {
         return Err(anyhow::Error::new(decode_runtime_error(status, &body)));
     }
-    serde_json::from_slice(&body).context("decode runtime response")
+    serde_json::from_slice::<T>(&body).context("decode runtime response")
 }
 
 #[async_trait]
@@ -328,9 +334,9 @@ mod tests {
     #[test]
     fn response_byte_limit_is_inclusive_and_failure_atomic() {
         let mut body = vec![0; MAX_RUNTIME_RESPONSE_BYTES - 1];
-        append_response_chunk(&mut body, &[1]).unwrap();
+        append_bounded(&mut body, &[1], MAX_RUNTIME_RESPONSE_BYTES).unwrap();
         assert_eq!(body.len(), MAX_RUNTIME_RESPONSE_BYTES);
-        assert!(append_response_chunk(&mut body, &[2]).is_err());
+        assert!(append_bounded(&mut body, &[2], MAX_RUNTIME_RESPONSE_BYTES).is_err());
         assert_eq!(body.len(), MAX_RUNTIME_RESPONSE_BYTES);
         assert_eq!(body.last(), Some(&1));
     }
@@ -376,5 +382,35 @@ mod tests {
         assert_eq!(target.process_id.0, process_id);
         assert_eq!(target.endpoint, endpoint);
         assert_eq!(registry.list().await.len(), 1);
+    }
+
+    #[test]
+    fn response_accumulation_is_bounded_and_failure_atomic() {
+        let mut body = vec![1, 2];
+        append_bounded(&mut body, &[3, 4], 4).unwrap();
+        assert_eq!(body, vec![1, 2, 3, 4]);
+        assert!(append_bounded(&mut body, &[5], 4).is_err());
+        assert_eq!(body, vec![1, 2, 3, 4]);
+        append_bounded(&mut body, &[], 4).unwrap();
+        assert!(append_bounded(&mut body, &[], 3).is_err());
+    }
+
+    #[test]
+    fn exhaustive_small_response_admission() {
+        for limit in 0..=16 {
+            for initial in 0..=16 {
+                for incoming in 0..=16 {
+                    let mut body = vec![1; initial];
+                    let before = body.clone();
+                    let result = append_bounded(&mut body, &vec![2; incoming], limit);
+                    assert_eq!(result.is_ok(), initial + incoming <= limit);
+                    if result.is_err() {
+                        assert_eq!(body, before);
+                    } else {
+                        assert_eq!(body.len(), initial + incoming);
+                    }
+                }
+            }
+        }
     }
 }

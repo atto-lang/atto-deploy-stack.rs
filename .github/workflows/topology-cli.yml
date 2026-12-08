@@ -1,0 +1,23 @@
+name: Topology CLI qualification
+on:
+  pull_request:
+  push:
+    branches:
+      - 'ci/topology-*'
+permissions:
+  contents: read
+jobs:
+  topology:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Workspace tests
+        run: cargo test --workspace --all-targets
+      - name: Validate all topology profiles
+        run: |
+          for manifest in examples/topologies/*.json; do
+            cargo run -p atto-control-plane --bin atto-topology -- plan "$manifest"
+          done
+      - name: Exhaustive graph model
+        run: node formal/verify_topology_graph.mjs

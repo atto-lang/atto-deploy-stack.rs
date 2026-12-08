@@ -18,8 +18,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Verify runtime response classification model
-        run: python3 formal/verify_runtime_response.py
+        run: |
+          python3 formal/verify_runtime_response.py
+          python3 formal/verify_actor_observability.py
+          python3 formal/verify_operation_ledger_v2.py
+          node formal/verify_topology_graph.mjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

@@ -342,3 +342,189 @@ mod tests {
         assert!(validate_process_generation(Uuid::new_v4()).is_ok());
     }
 }
+
+
+/// Backend-neutral operational sampling helpers. Samples are scoped to a
+/// process boot and actor incarnation; callers must provide monotonic runtime
+/// ticks, not wall-clock time. These helpers do not collect runtime metrics.
+pub mod observability {
+    use super::{ActorRef, ProcessGeneration, ProcessId};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CounterSample {
+        pub process: ProcessId,
+        pub boot: ProcessGeneration,
+        pub actor: ActorRef,
+        pub monotonic_ns: u64,
+        pub received: u64,
+        pub processed: u64,
+        pub cpu_ns: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CounterDelta {
+        pub elapsed_ns: u64,
+        pub received: u64,
+        pub processed: u64,
+        pub cpu_ns: u64,
+    }
+
+    /// None means unavailable, not zero. Never bridge a restart, a counter
+    /// regression, a saturated counter, or a non-increasing sample clock.
+    pub fn counter_delta(old: &CounterSample, new: &CounterSample) -> Option<CounterDelta> {
+        if old.process != new.process
+            || old.boot != new.boot
+            || old.actor != new.actor
+            || old.process.0.is_nil()
+            || old.boot.is_nil()
+            || old.actor.id.is_nil()
+            || old.actor.generation == 0
+            || old.processed > old.received
+            || new.processed > new.received
+            || [old.received, old.processed, old.cpu_ns, new.received, new.processed, new.cpu_ns]
+                .contains(&u64::MAX)
+        {
+            return None;
+        }
+        let elapsed_ns = new.monotonic_ns.checked_sub(old.monotonic_ns)?;
+        if elapsed_ns == 0 {
+            return None;
+        }
+        Some(CounterDelta {
+            elapsed_ns,
+            received: new.received.checked_sub(old.received)?,
+            processed: new.processed.checked_sub(old.processed)?,
+            cpu_ns: new.cpu_ns.checked_sub(old.cpu_ns)?,
+        })
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Pressure {
+        Unknown,
+        Normal,
+        High,
+        Full,
+    }
+
+    /// Use exact integer arithmetic, including near u64::MAX. A capacity
+    /// of zero or missing capacity is unknown; an over-capacity observation
+    /// is inconsistent, not a valid full mailbox. High means at least 80%.
+    pub fn mailbox_pressure(depth: u64, capacity: Option<u64>) -> Pressure {
+        match capacity {
+            Some(cap) if cap > 0 && depth <= cap => {
+                if depth == cap {
+                    Pressure::Full
+                } else if u128::from(depth) * 5 >= u128::from(cap) * 4 {
+                    Pressure::High
+                } else {
+                    Pressure::Normal
+                }
+            }
+            _ => Pressure::Unknown,
+        }
+    }
+
+    /// Disjoint actor states must fit within the total even when counters
+    /// are at integer limits. Saturating addition would hide overflow.
+    pub fn valid_state_counts(total: u64, running: u64, suspended: u64) -> bool {
+        running <= total && suspended <= total - running
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use uuid::Uuid;
+
+        #[test]
+        fn exhaustive_small_state_counts() {
+            for total in 0..=31 {
+                for running in 0..=31 {
+                    for suspended in 0..=31 {
+                        assert_eq!(
+                            valid_state_counts(total, running, suspended),
+                            u128::from(running) + u128::from(suspended) <= u128::from(total)
+                        );
+                    }
+                }
+            }
+            assert!(!valid_state_counts(u64::MAX, u64::MAX, 1));
+            assert!(valid_state_counts(u64::MAX, u64::MAX - 1, 1));
+        }
+
+        #[test]
+        fn exhaustive_pressure_classification() {
+            for cap in 0..=255 {
+                for depth in 0..=256 {
+                    let expected = if cap == 0 || depth > cap {
+                        Pressure::Unknown
+                    } else if depth == cap {
+                        Pressure::Full
+                    } else if depth >= (cap * 4_u64).div_ceil(5) {
+                        Pressure::High
+                    } else {
+                        Pressure::Normal
+                    };
+                    assert_eq!(mailbox_pressure(depth, Some(cap)), expected);
+                }
+            }
+            assert_eq!(mailbox_pressure(0, None), Pressure::Unknown);
+            assert_eq!(mailbox_pressure(u64::MAX, Some(u64::MAX)), Pressure::Full);
+            assert_eq!(mailbox_pressure(u64::MAX - 1, Some(u64::MAX)), Pressure::High);
+        }
+
+        fn sample() -> CounterSample {
+            CounterSample {
+                process: ProcessId(Uuid::from_u128(1)),
+                boot: Uuid::from_u128(2),
+                actor: ActorRef {
+                    id: Uuid::from_u128(3),
+                    generation: 1,
+                },
+                monotonic_ns: 10,
+                received: 12,
+                processed: 9,
+                cpu_ns: 3,
+            }
+        }
+
+        #[test]
+        fn counter_deltas_are_generation_scoped_and_fail_closed() {
+            let old = sample();
+            let mut new = old.clone();
+            new.monotonic_ns = 20;
+            new.received = 14;
+            new.processed = 13;
+            new.cpu_ns = 4;
+            assert_eq!(
+                counter_delta(&old, &new),
+                Some(CounterDelta {
+                    elapsed_ns: 10,
+                    received: 2,
+                    processed: 4,
+                    cpu_ns: 1,
+                })
+            );
+            let mut invalid = new.clone();
+            invalid.boot = Uuid::from_u128(4);
+            assert_eq!(counter_delta(&old, &invalid), None);
+            invalid = new.clone();
+            invalid.actor.generation += 1;
+            assert_eq!(counter_delta(&old, &invalid), None);
+            invalid = new.clone();
+            invalid.process = ProcessId(Uuid::from_u128(5));
+            assert_eq!(counter_delta(&old, &invalid), None);
+            invalid = new.clone();
+            invalid.monotonic_ns = old.monotonic_ns;
+            assert_eq!(counter_delta(&old, &invalid), None);
+            invalid = new.clone();
+            invalid.cpu_ns = 2;
+            assert_eq!(counter_delta(&old, &invalid), None);
+            invalid = new.clone();
+            invalid.received = u64::MAX;
+            assert_eq!(counter_delta(&old, &invalid), None);
+            invalid = new;
+            invalid.processed = 15;
+            assert_eq!(counter_delta(&old, &invalid), None);
+        }
+    }
+}
