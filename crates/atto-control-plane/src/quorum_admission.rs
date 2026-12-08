@@ -83,7 +83,17 @@ pub struct AdmittedStream {
     stream: TcpStream,
     permit: Permit,
 }
+#[derive(Debug)]
+pub enum LimitedReceiveError { Rate(crate::quorum_rate::RateError), Stream(StreamError) }
+
 impl AdmittedStream {
+    /// Charge an attempted frame before reading any untrusted bytes.
+    /// Rate rejection consumes the owned socket and releases its permit.
+    pub async fn receive_limited(self, gate: &crate::quorum_rate::RequestGate, membership: &Membership, deadline: Duration) -> Result<(Self, Frame), LimitedReceiveError> {
+        gate.charge(self.permit.peer).map_err(LimitedReceiveError::Rate)?;
+        self.receive(membership, deadline).await.map_err(LimitedReceiveError::Stream)
+    }
+
     pub async fn receive(self, membership: &Membership, deadline: Duration) -> Result<(Self, Frame), StreamError> {
         let Self { stream, permit } = self;
         let (stream, frame) = quorum_stream::receive(stream, membership, deadline).await?;
