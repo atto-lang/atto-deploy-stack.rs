@@ -80,6 +80,24 @@ pub struct OperationRecord {
 }
 
 impl OperationRecord {
+    pub fn recovery_identity(&self) -> anyhow::Result<atto_control_protocol::reconciliation::RecoveryIdentity> {
+        let mut segments = self.target.split('/');
+        let process = segments.next().and_then(|p| p.strip_prefix("process:"))
+            .context("missing durable process identity")?;
+        let boot = segments.next().and_then(|p| p.strip_prefix("process-generation:"))
+            .context("missing durable process generation")?;
+        let identity = atto_control_protocol::reconciliation::RecoveryIdentity {
+            process_id: Uuid::parse_str(process)?,
+            process_generation: Uuid::parse_str(boot)?,
+            idempotency_key: self.idempotency_key,
+            kind: self.kind.clone(),
+            target: self.target.clone(),
+            request_fingerprint: self.request_fingerprint.clone(),
+        };
+        anyhow::ensure!(identity.valid(), "invalid durable command identity");
+        Ok(identity)
+    }
+
     /// Recover the authoritative receipt identity from durable v2 fields.
     pub fn receipt_identity(&self) -> anyhow::Result<ReceiptIdentity> {
         // The v2 API records canonical UUIDs in the durable target before dispatch.

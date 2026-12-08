@@ -802,6 +802,38 @@ async fn reconcile_operation(
     Ok(Json(updated))
 }
 
+/// Recovery accepts no caller receipt and never reissues a pending command.
+async fn recover_operation(
+    State(state): State<AppState>,
+    Path(operation_id): Path<Uuid>,
+) -> Result<Json<OperationRecord>, ApiError> {
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy", "reconciliation capacity exhausted", true)
+    })?;
+    let ledger = state.ledger.clone();
+    let current = tokio::task::spawn_blocking(move || ledger.get_operation(operation_id))
+        .await.map_err(ledger_failure)?.map_err(ledger_failure)?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_operation", "unknown operation ID", false))?;
+    if current.status != OperationStatus::Pending {
+        return Ok(Json(current));
+    }
+    let expected = current.recovery_identity().map_err(|_| {
+        ApiError::new(StatusCode::CONFLICT, "recovery_identity_required", "durable command identity required", false)
+    })?;
+    let process = target(&state, expected.process_id).await?;
+    let receipt = state.runtime.recover_operation(&process, &expected).await.map_err(|_| {
+        // Even an authenticated 404 does not prove nonexecution.
+        ApiError::new(StatusCode::BAD_GATEWAY, "runtime_receipt_unavailable", "authoritative receipt unavailable; do not redispatch", true)
+    })?;
+    let ledger = state.ledger.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ledger.accept_runtime_operation(operation_id, receipt.operation_id, receipt.accepted_at_unix_ms,
+            "Runtime accepted the operation")
+    }).await.map_err(ledger_failure)?.map_err(ledger_failure)?;
+    Ok(Json(updated))
+}
+
 async fn get_operation_by_key(
     State(state): State<AppState>,
     Path(key): Path<Uuid>,
@@ -1039,6 +1071,7 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
         )
         .route("/operations/{operation_id}", get(get_operation))
         .route("/operations/{operation_id}/reconcile", post(reconcile_operation))
+        .route("/operations/{operation_id}/recover", post(recover_operation))
         .route("/operations/by-key/{key}", get(get_operation_by_key))
         .route("/audit/events", get(list_audit_events))
         .layer(DefaultBodyLimit::max(64 * 1024))
