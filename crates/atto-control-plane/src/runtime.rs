@@ -138,12 +138,45 @@ impl HttpRuntimeClient {
     }
 }
 
+/// Upper bound on bytes accumulated from a runtime response, including errors.
+const MAX_RUNTIME_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn append_bounded(
+    body: &mut Vec<u8>,
+    chunk: &[u8],
+    limit: usize,
+) -> anyhow::Result<()> {
+    let remaining = limit
+        .checked_sub(body.len())
+        .ok_or_else(|| anyhow!("runtime response exceeds byte limit"))?;
+    if chunk.len() > remaining {
+        return Err(anyhow!("runtime response exceeds byte limit"));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_bounded_response(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_RUNTIME_RESPONSE_BYTES as u64)
+    {
+        return Err(anyhow!("runtime response exceeds byte limit"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("read runtime response")? {
+        append_bounded(&mut body, &chunk, MAX_RUNTIME_RESPONSE_BYTES)?;
+    }
+    Ok(body)
+}
+
 async fn decode_response<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> anyhow::Result<T> {
     let status = response.status();
+    let body = read_bounded_response(response).await?;
     if !status.is_success() {
-        let error = response.json::<RuntimeError>().await.unwrap_or_else(|_| RuntimeError {
+        let error = serde_json::from_slice::<RuntimeError>(&body).unwrap_or_else(|_| RuntimeError {
             code: "invalid_runtime_error".to_owned(),
             message: format!("runtime returned HTTP {status} without a valid error body"),
             retryable: status.is_server_error(),
@@ -155,10 +188,7 @@ async fn decode_response<T: serde::de::DeserializeOwned>(
             retryable: error.retryable,
         }));
     }
-    response
-        .json::<T>()
-        .await
-        .context("decode runtime response")
+    serde_json::from_slice::<T>(&body).context("decode runtime response")
 }
 
 #[async_trait]
@@ -300,4 +330,35 @@ mod tests {
         assert_eq!(target.endpoint, endpoint);
         assert_eq!(registry.list().await.len(), 1);
     }
+
+    #[test]
+    fn response_accumulation_is_bounded_and_failure_atomic() {
+        let mut body = vec![1, 2];
+        append_bounded(&mut body, &[3, 4], 4).unwrap();
+        assert_eq!(body, vec![1, 2, 3, 4]);
+        assert!(append_bounded(&mut body, &[5], 4).is_err());
+        assert_eq!(body, vec![1, 2, 3, 4]);
+        append_bounded(&mut body, &[], 4).unwrap();
+        assert!(append_bounded(&mut body, &[], 3).is_err());
+    }
+
+    #[test]
+    fn exhaustive_small_response_admission() {
+        for limit in 0..=16 {
+            for initial in 0..=16 {
+                for incoming in 0..=16 {
+                    let mut body = vec![1; initial];
+                    let before = body.clone();
+                    let result = append_bounded(&mut body, &vec![2; incoming], limit);
+                    assert_eq!(result.is_ok(), initial + incoming <= limit);
+                    if result.is_err() {
+                        assert_eq!(body, before);
+                    } else {
+                        assert_eq!(body.len(), initial + incoming);
+                    }
+                }
+            }
+        }
+    }
+
 }
