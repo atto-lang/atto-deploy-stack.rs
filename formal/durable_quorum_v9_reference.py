@@ -10,6 +10,8 @@ import tempfile
 
 SQL = (Path(__file__).resolve().parents[1] / "crates/atto-control-plane/src/quorum_schema.sql").read_text()
 ID = bytes([1]) * 16
+DOMAIN = bytes([9]) * 16
+ROSTER = bytes([7]) * 32
 MAX = 2**64 - 1
 def enc(n):
     return n.to_bytes(8, "big")
@@ -24,11 +26,11 @@ def init(p):
     Path(p).touch(exist_ok=False)
     db = connect(p)
     db.executescript(SQL)
-    db.execute("INSERT INTO quorum_acceptor VALUES (1,?,?,NULL,NULL)", (ID,enc(0)))
+    db.execute("INSERT INTO quorum_acceptor VALUES (1,?,?,?,?,NULL,NULL)", (ID,DOMAIN,ROSTER,enc(0)))
     db.close()
 def read(db):
-    i,p,b,v = db.execute("SELECT identity,promised,accepted_ballot,accepted_value FROM quorum_acceptor WHERE singleton=1").fetchone()
-    assert i == ID
+    i,d,r,p,b,v = db.execute("SELECT identity,domain,roster,promised,accepted_ballot,accepted_value FROM quorum_acceptor WHERE singleton=1").fetchone()
+    assert (i,d,r) == (ID,DOMAIN,ROSTER)
     return dec(p), None if b is None else (dec(b),v[0])
 def expected(s,b,v):
     p,a = s
@@ -38,8 +40,8 @@ def expected(s,b,v):
     if a is not None and a[0] == b and a[1] != v: return "conflict",s
     return "ok",(b,(b,v))
 def update(db,p,a):
-    db.execute("UPDATE quorum_acceptor SET promised=?,accepted_ballot=?,accepted_value=? WHERE singleton=1 AND identity=?",
-        (enc(p),None if a is None else enc(a[0]),None if a is None else bytes([a[1]])*32,ID))
+    db.execute("UPDATE quorum_acceptor SET promised=?,accepted_ballot=?,accepted_value=? WHERE singleton=1 AND identity=? AND domain=? AND roster=?",
+        (enc(p),None if a is None else enc(a[0]),None if a is None else bytes([a[1]])*32,ID,DOMAIN,ROSTER))
 def apply(db,b,v,crash=None):
     db.execute("BEGIN IMMEDIATE")
     p,a = read(db)
