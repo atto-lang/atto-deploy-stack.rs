@@ -2,6 +2,7 @@
 //! No valid-snapshot rollback or cloned-database resistance is claimed.
 //! Only authenticated, globally unique ballots may reach this layer.
 use crate::quorum_acceptor::{Accepted, Acceptor, Reject};
+use crate::phase_one::{Membership, Promise};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{fs::OpenOptions, path::Path, time::Duration};
@@ -65,33 +66,35 @@ pub(crate) fn create_private_file(path: &Path) -> Result<()> {
 pub struct DurableAcceptor {
     db: Connection,
     identity: [u8; 16],
+    domain: [u8; 16],
+    roster: [u8; 32],
 }
 
 impl DurableAcceptor {
     /// Explicit provisioning only. Existing paths are never reinitialized.
-    pub fn provision(path: &Path, identity: [u8; 16]) -> Result<Self> {
-        ensure!(identity != [0; 16], "nil acceptor identity");
+    pub fn provision(path: &Path, membership: &Membership, identity: [u8; 16]) -> Result<Self> {
+        ensure!(membership.contains(&identity), "acceptor is not enrolled");
         create_private_file(path)?;
-        let mut store = Self::connect(path, identity)?;
+        let mut store = Self::connect(path, membership, identity)?;
         let tx = store.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("quorum_schema.sql"))?;
         tx.execute(
-            "INSERT INTO quorum_acceptor VALUES (1, ?1, ?2, NULL, NULL)",
-            params![&identity[..], &[0u8; 8][..]],
+            "INSERT INTO quorum_acceptor (singleton, identity, domain, roster, promised, accepted_ballot, accepted_value) VALUES (1, ?1, ?2, ?3, ?4, NULL, NULL)",
+            params![&identity[..], &store.domain[..], &store.roster[..], &[0u8; 8][..]],
         )?;
         tx.commit()?;
         Ok(store)
     }
 
     /// Recovery never creates a missing database or inserts an absent row.
-    pub fn open(path: &Path, identity: [u8; 16]) -> Result<Self> {
-        let store = Self::connect(path, identity)?;
-        Self::read(&store.db, identity)?;
+    pub fn open(path: &Path, membership: &Membership, identity: [u8; 16]) -> Result<Self> {
+        let store = Self::connect(path, membership, identity)?;
+        Self::read(&store.db, identity, store.domain, store.roster)?;
         Ok(store)
     }
 
-    fn connect(path: &Path, identity: [u8; 16]) -> Result<Self> {
-        ensure!(identity != [0; 16], "nil acceptor identity");
+    fn connect(path: &Path, membership: &Membership, identity: [u8; 16]) -> Result<Self> {
+        ensure!(membership.contains(&identity), "acceptor is not enrolled");
         private_path(path, true)?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(Duration::from_secs(5))?;
@@ -100,17 +103,19 @@ impl DurableAcceptor {
         db.pragma_update(None, "synchronous", "FULL")?;
         let sync: i64 = db.pragma_query_value(None, "synchronous", |r| r.get(0))?;
         ensure!(sync == 2, "FULL synchronous unavailable");
-        Ok(Self { db, identity })
+        Ok(Self { db, identity, domain: membership.domain(), roster: membership.fingerprint() })
     }
 
-    fn read(db: &Connection, identity: [u8; 16]) -> Result<Acceptor> {
-        let (id, promise, ballot, value): (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>) =
+    fn read(db: &Connection, identity: [u8; 16], domain: [u8; 16], roster: [u8; 32]) -> Result<Acceptor> {
+        type Row = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let (id, stored_domain, stored_roster, promise, ballot, value): Row =
             db.query_row(
-                "SELECT identity, promised, accepted_ballot, accepted_value FROM quorum_acceptor WHERE singleton=1",
+                "SELECT identity, domain, roster, promised, accepted_ballot, accepted_value FROM quorum_acceptor WHERE singleton=1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )?;
         ensure!(id.as_slice() == &identity[..], "acceptor identity mismatch");
+        ensure!(stored_domain.as_slice() == &domain[..] && stored_roster.as_slice() == &roster[..], "acceptor scope mismatch");
         let promised = u64::from_be_bytes(promise.try_into().map_err(|_| anyhow::anyhow!("invalid promise width"))?);
         let accepted = match (ballot, value) {
             (None, None) => None,
@@ -123,17 +128,35 @@ impl DurableAcceptor {
         Acceptor::restore(promised, accepted).map_err(|e| anyhow::anyhow!("invalid persisted state: {e:?}"))
     }
 
-    pub fn prepare(&mut self, ballot: u64) -> Result<std::result::Result<Acceptor, Reject>> {
-        self.apply(|a| a.prepare(ballot))
+    fn check_scope(&self, domain: [u8; 16], roster: [u8; 32], ballot: u64) -> Result<()> {
+        ensure!(domain == self.domain && roster == self.roster, "request scope mismatch");
+        ensure!(ballot >> 16 != 0 && ballot as u16 != 0, "invalid wire ballot");
+        Ok(())
     }
 
-    pub fn accept(&mut self, ballot: u64, value: [u8; 32]) -> Result<std::result::Result<Acceptor, Reject>> {
+    /// The transport must authenticate the requesting proposer before entry.
+    /// Return the committed prepare snapshot, never a pre-commit promise.
+    pub fn prepare(&mut self, domain: [u8; 16], roster: [u8; 32], ballot: u64) -> Result<std::result::Result<Promise, Reject>> {
+        self.check_scope(domain, roster, ballot)?;
+        let committed = self.apply(|a| a.prepare(ballot))?;
+        Ok(committed.map(|a| Promise {
+            domain,
+            member: self.identity,
+            ballot: a.promised(),
+            accepted: a.accepted(),
+        }))
+    }
+
+    /// Trusted transport boundary: authenticate the proposer and its phase-two
+    /// message before entry. This is not a phase-two certificate validator.
+    pub fn accept(&mut self, domain: [u8; 16], roster: [u8; 32], ballot: u64, value: [u8; 32]) -> Result<std::result::Result<Acceptor, Reject>> {
+        self.check_scope(domain, roster, ballot)?;
         self.apply(|a| a.accept(ballot, value))
     }
 
     fn apply(&mut self, f: impl FnOnce(Acceptor) -> std::result::Result<Acceptor, Reject>) -> Result<std::result::Result<Acceptor, Reject>> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let old = Self::read(&tx, self.identity)?;
+        let old = Self::read(&tx, self.identity, self.domain, self.roster)?;
         let next = match f(old) {
             Ok(next) => next,
             Err(e) => {
@@ -146,8 +169,8 @@ impl DurableAcceptor {
         let ballot = accepted.map(|a| a.ballot.to_be_bytes());
         let value = accepted.map(|a| a.value);
         let n = tx.execute(
-            "UPDATE quorum_acceptor SET promised=?1, accepted_ballot=?2, accepted_value=?3 WHERE singleton=1 AND identity=?4",
-            params![&promise[..], ballot.as_ref().map(|b| &b[..]), value.as_ref().map(|v| &v[..]), &self.identity[..]],
+            "UPDATE quorum_acceptor SET promised=?1, accepted_ballot=?2, accepted_value=?3 WHERE singleton=1 AND identity=?4 AND domain=?5 AND roster=?6",
+            params![&promise[..], ballot.as_ref().map(|b| &b[..]), value.as_ref().map(|v| &v[..]), &self.identity[..], &self.domain[..], &self.roster[..]],
         )?;
         ensure!(n == 1, "acceptor row changed or missing");
         tx.commit().context("durable acceptor commit failed; do not acknowledge")?;
@@ -159,6 +182,9 @@ impl DurableAcceptor {
 mod tests {
     use super::*;
 
+    fn membership() -> Membership { Membership::new([9; 16], &[[1; 16], [2; 16], [3; 16]]).unwrap() }
+    fn scope() -> [u8; 32] { membership().fingerprint() }
+
     #[cfg(unix)]
     #[test]
     fn unsafe_paths_fail_closed() {
@@ -169,29 +195,29 @@ mod tests {
         let path = dir.path().join("acceptor.sqlite");
         let orphan = dir.path().join("acceptor.sqlite-wal");
         std::fs::write(&orphan, b"old journal").unwrap();
-        assert!(DurableAcceptor::provision(&path, [1; 16]).is_err());
+        assert!(DurableAcceptor::provision(&path, &membership(), [1; 16]).is_err());
         assert!(!path.exists());
         std::fs::remove_file(orphan).unwrap();
-        let a = DurableAcceptor::provision(&path, [1; 16]).unwrap();
+        let a = DurableAcceptor::provision(&path, &membership(), [1; 16]).unwrap();
         drop(a);
         let alias = dir.path().join("alias.sqlite");
         symlink(&path, &alias).unwrap();
-        assert!(DurableAcceptor::open(&alias, [1; 16]).is_err());
+        assert!(DurableAcceptor::open(&alias, &membership(), [1; 16]).is_err());
         std::fs::remove_file(&alias).unwrap();
         std::fs::hard_link(&path, &alias).unwrap();
-        assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
+        assert!(DurableAcceptor::open(&path, &membership(), [1; 16]).is_err());
         std::fs::remove_file(&alias).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
+        assert!(DurableAcceptor::open(&path, &membership(), [1; 16]).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let sidecar = dir.path().join("acceptor.sqlite-wal");
         symlink(&alias, &sidecar).unwrap();
-        assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
+        assert!(DurableAcceptor::open(&path, &membership(), [1; 16]).is_err());
         std::fs::remove_file(&sidecar).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
+        assert!(DurableAcceptor::open(&path, &membership(), [1; 16]).is_err());
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(DurableAcceptor::open(&path, [1; 16]).is_ok());
+        assert!(DurableAcceptor::open(&path, &membership(), [1; 16]).is_ok());
     }
 
     #[test]
@@ -199,13 +225,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("acceptor.sqlite");
-        let mut a = DurableAcceptor::provision(&path, [1; 16]).unwrap();
-        a.accept(u64::MAX, [9; 32]).unwrap().unwrap();
+        let mut a = DurableAcceptor::provision(&path, &membership(), [1; 16]).unwrap();
+        a.accept([9;16], scope(), u64::MAX, [9; 32]).unwrap().unwrap();
         drop(a);
-        let mut b = DurableAcceptor::open(&path, [1; 16]).unwrap();
-        assert_eq!(b.prepare(1).unwrap(), Err(Reject::StaleBallot));
-        assert_eq!(b.accept(u64::MAX, [8; 32]).unwrap(), Err(Reject::ConflictingValue));
-        assert_eq!(b.prepare(u64::MAX).unwrap().unwrap().accepted().unwrap().value, [9; 32]);
+        let mut b = DurableAcceptor::open(&path, &membership(), [1; 16]).unwrap();
+        assert_eq!(b.prepare([9;16], scope(), 65537).unwrap(), Err(Reject::StaleBallot));
+        assert_eq!(b.accept([9;16], scope(), u64::MAX, [8; 32]).unwrap(), Err(Reject::ConflictingValue));
+        assert_eq!(b.prepare([9;16], scope(), u64::MAX).unwrap().unwrap().accepted.unwrap().value, [9; 32]);
+    }
+
+    #[test]
+    fn scope_recovery_and_committed_prepare() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
+        let path = dir.path().join("scope.sqlite");
+        let m = membership();
+        let wrong = Membership::new([9;16], &[[1;16], [2;16], [4;16]]).unwrap();
+        assert!(DurableAcceptor::provision(&path, &m, [4;16]).is_err());
+        let mut a = DurableAcceptor::provision(&path, &m, [1;16]).unwrap();
+        assert!(a.prepare([9;16], wrong.fingerprint(), 65537).is_err());
+        assert!(a.prepare([8;16], scope(), 65537).is_err());
+        assert!(a.prepare([9;16], scope(), 1).is_err());
+        let p = a.prepare([9;16], scope(), 65537).unwrap().unwrap();
+        assert_eq!(p.member, [1;16]);
+        assert_eq!(p.ballot, 65537);
+        assert_eq!(p.accepted, None);
+        a.accept([9;16], scope(), 65537, [7;32]).unwrap().unwrap();
+        drop(a);
+        assert!(DurableAcceptor::open(&path, &wrong, [1;16]).is_err());
+        let mut a = DurableAcceptor::open(&path, &m, [1;16]).unwrap();
+        let p = a.prepare([9;16], scope(), 131073).unwrap().unwrap();
+        assert_eq!(p.accepted.unwrap().value, [7;32]);
+        assert_eq!(p.ballot, 131073);
     }
 
     #[test]
@@ -213,16 +264,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("acceptor.sqlite");
-        assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
+        assert!(DurableAcceptor::open(&path, &membership(), [1; 16]).is_err());
         assert!(!path.exists());
-        let a = DurableAcceptor::provision(&path, [1; 16]).unwrap();
-        assert!(DurableAcceptor::provision(&path, [1; 16]).is_err());
-        assert!(DurableAcceptor::open(&path, [2; 16]).is_err());
+        let a = DurableAcceptor::provision(&path, &membership(), [1; 16]).unwrap();
+        assert!(DurableAcceptor::provision(&path, &membership(), [1; 16]).is_err());
+        assert!(DurableAcceptor::open(&path, &membership(), [2; 16]).is_err());
         drop(a);
         let db = Connection::open(&path).unwrap();
         db.execute("DELETE FROM quorum_acceptor", []).unwrap();
         drop(db);
-        assert!(DurableAcceptor::open(&path, [1; 16]).is_err());
+        assert!(DurableAcceptor::open(&path, &membership(), [1; 16]).is_err());
     }
 
     #[test]
@@ -230,10 +281,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
         let path = dir.path().join("acceptor.sqlite");
-        let mut a = DurableAcceptor::provision(&path, [1; 16]).unwrap();
-        let mut b = DurableAcceptor::open(&path, [1; 16]).unwrap();
-        a.accept(4, [1; 32]).unwrap().unwrap();
-        assert_eq!(b.accept(4, [2; 32]).unwrap(), Err(Reject::ConflictingValue));
-        assert_eq!(b.accept(3, [1; 32]).unwrap(), Err(Reject::StaleBallot));
+        let mut a = DurableAcceptor::provision(&path, &membership(), [1; 16]).unwrap();
+        let mut b = DurableAcceptor::open(&path, &membership(), [1; 16]).unwrap();
+        a.accept([9;16], scope(), 65540, [1; 32]).unwrap().unwrap();
+        assert_eq!(b.accept([9;16], scope(), 65540, [2; 32]).unwrap(), Err(Reject::ConflictingValue));
+        assert_eq!(b.accept([9;16], scope(), 65539, [1; 32]).unwrap(), Err(Reject::StaleBallot));
     }
 }
