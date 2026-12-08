@@ -432,7 +432,12 @@ impl OperationLedger {
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
         if !matches!(&current.status, OperationStatus::Pending) {
-            if current.runtime_operation_id == Some(runtime_operation_id) {
+            if matches!(
+                &current.status,
+                OperationStatus::Accepted | OperationStatus::Running | OperationStatus::Converged
+            ) && current.runtime_operation_id == Some(runtime_operation_id)
+                && current.runtime_accepted_at_unix_ms == Some(accepted_at_unix_ms)
+            {
                 tx.commit()?;
                 return Ok(current);
             }
@@ -1088,6 +1093,36 @@ mod tests {
         let unchanged = ledger.get_operation(record.operation_id).unwrap().unwrap();
         assert_eq!(unchanged.status, OperationStatus::Accepted);
         assert_eq!(unchanged.runtime_operation_id, Some(runtime_id));
+    }
+
+    #[test]
+    fn replay_requires_original_runtime_id_and_timestamp() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
+        let runtime_id = Uuid::new_v4();
+        let timestamp = 1_800_000_000_000;
+        ledger
+            .accept_runtime_operation(record.operation_id, runtime_id, timestamp, "accepted")
+            .unwrap();
+        let replay = ledger
+            .accept_runtime_operation(record.operation_id, runtime_id, timestamp, "replay")
+            .unwrap();
+        assert_eq!(replay.runtime_message.as_deref(), Some("accepted"));
+        assert!(
+            ledger
+                .accept_runtime_operation(record.operation_id, runtime_id, timestamp + 1, "replay")
+                .is_err()
+        );
+        assert!(
+            ledger
+                .accept_runtime_operation(record.operation_id, Uuid::new_v4(), timestamp, "replay")
+                .is_err()
+        );
+        let unchanged = ledger.get_operation(record.operation_id).unwrap().unwrap();
+        assert_eq!(unchanged.status, OperationStatus::Accepted);
+        assert_eq!(unchanged.runtime_operation_id, Some(runtime_id));
+        assert_eq!(unchanged.runtime_accepted_at_unix_ms, Some(timestamp));
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
     }
 
     #[test]
