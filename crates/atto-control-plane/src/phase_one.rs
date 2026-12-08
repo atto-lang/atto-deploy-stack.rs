@@ -163,6 +163,8 @@ mod tests {
         let b = Membership::new(D, &[[3;16], [1;16], [2;16]]).unwrap();
         let c = Membership::new(D, &[[1;16], [2;16], [4;16]]).unwrap();
         assert_eq!(a.fingerprint(), b.fingerprint());
+        // Independent Python/Node/Java SHA-256 reference vector.
+        assert_eq!(Membership::new([1; 16], &[[1; 16], [2; 16], [3; 16]]).unwrap().fingerprint(), [0x0a, 0x4a, 0x73, 0x4d, 0x1f, 0x41, 0x0c, 0x50, 0xf8, 0xa0, 0xfa, 0xf1, 0x62, 0xb2, 0xbb, 0xae, 0x56, 0x02, 0xd5, 0x06, 0x7e, 0x96, 0x83, 0x69, 0xa4, 0x39, 0x2e, 0xfc, 0x99, 0xd0, 0x64, 0x81]);
         assert_ne!(a.fingerprint(), c.fingerprint());
         assert_ne!(a.fingerprint(), Membership::new([8;16], &[[1;16], [2;16], [3;16]]).unwrap().fingerprint());
         let r = reply(1, None);
