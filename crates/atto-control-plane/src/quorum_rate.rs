@@ -1,7 +1,7 @@
 //! Shared process-local pre-authentication request budgets. A peer entry is
 //! retained until fully replenished, even after disconnect; a full table
 //! rejects new peers instead of evicting depleted budgets.
-use std::{collections::BTreeMap, net::IpAddr, sync::{Arc, Mutex}, time::Instant};
+use std::{collections::{BTreeMap, BTreeSet}, net::IpAddr, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 const SCALE: u128 = 1_000_000_000;
 pub const MAX_PEERS: usize = 4096;
@@ -36,7 +36,18 @@ impl Bucket {
         }
     }
 }
-struct State { global: Bucket, peers: BTreeMap<IpAddr, Bucket> }
+#[derive(Clone, Copy)]
+struct PeerEntry { bucket: Bucket, full_at: Instant }
+struct State {
+    global: Bucket,
+    peers: BTreeMap<IpAddr, PeerEntry>,
+    expiry: BTreeSet<(Instant, IpAddr)>,
+}
+fn full_at(bucket: Bucket, budget: Budget) -> Option<Instant> {
+    let debt = budget.capacity() - bucket.credit;
+    let nanos = debt.div_ceil(u128::from(budget.per_second));
+    bucket.last.checked_add(Duration::from_nanos(u64::try_from(nanos).ok()?))
+}
 struct Inner { global: Budget, peer: Budget, max_peers: usize, state: Mutex<State> }
 
 /// Clones share accounting. Use a single instance across all admitted sockets.
@@ -48,7 +59,7 @@ impl RequestGate {
         if max_peers == 0 || max_peers > MAX_PEERS { return Err(RateError::Configuration); }
         Ok(Self(Arc::new(Inner {
             global, peer, max_peers,
-            state: Mutex::new(State { global: Bucket::full(global, Instant::now()), peers: BTreeMap::new() }),
+            state: Mutex::new(State { global: Bucket::full(global, Instant::now()), peers: BTreeMap::new(), expiry: BTreeSet::new() }),
         })))
     }
     pub(crate) fn charge(&self, ip: IpAddr) -> Result<(), RateError> {
@@ -59,21 +70,36 @@ impl RequestGate {
     }
     fn charge_locked(&self, state: &mut State, ip: IpAddr, now: Instant) -> Result<(), RateError> {
         let ip = match ip { IpAddr::V6(v) => v.to_ipv4_mapped().map_or(ip, IpAddr::V4), _ => ip };
+        if now < state.global.last { return Err(RateError::Global); }
         state.global.replenish(self.0.global, now);
         if state.global.credit < SCALE { return Err(RateError::Global); }
-        if !state.peers.contains_key(&ip) && state.peers.len() >= self.0.max_peers {
-            // Scan only on capacity pressure, never evict partially depleted peers.
-            state.peers.retain(|_, b| {
-                b.replenish(self.0.peer, now);
-                b.credit < self.0.peer.capacity()
-            });
-            if state.peers.len() >= self.0.max_peers { return Err(RateError::TableFull); }
-        }
-        let peer = state.peers.entry(ip).or_insert_with(|| Bucket::full(self.0.peer, now));
+        let previous = state.peers.get(&ip).copied();
+        let mut peer = previous.map_or_else(|| Bucket::full(self.0.peer, now), |p| p.bucket);
         peer.replenish(self.0.peer, now);
         if peer.credit < SCALE { return Err(RateError::Peer); }
-        // Commit both debits under the same lock. No refund after failed I/O.
+        if now < peer.last { return Err(RateError::Unavailable); }
         peer.credit -= SCALE;
+        let deadline = full_at(peer, self.0.peer).ok_or(RateError::Unavailable)?;
+
+        // At most one indexed expiry is examined on table pressure. No scan,
+        // stale heap records, or eviction of a partially replenished bucket.
+        let evict = if previous.is_none() && state.peers.len() >= self.0.max_peers {
+            let &(when, victim) = state.expiry.first().ok_or(RateError::Unavailable)?;
+            if when > now { return Err(RateError::TableFull); }
+            let entry = state.peers.get(&victim).ok_or(RateError::Unavailable)?;
+            if entry.full_at != when { return Err(RateError::Unavailable); }
+            Some((when, victim))
+        } else { None };
+
+        if let Some(prior) = previous {
+            if !state.expiry.remove(&(prior.full_at, ip)) { return Err(RateError::Unavailable); }
+        }
+        if let Some((when, victim)) = evict {
+            state.expiry.remove(&(when, victim));
+            state.peers.remove(&victim);
+        }
+        state.peers.insert(ip, PeerEntry { bucket: peer, full_at: deadline });
+        state.expiry.insert((deadline, ip));
         state.global.credit -= SCALE;
         Ok(())
     }
@@ -82,7 +108,6 @@ impl RequestGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     fn ip(n: u8) -> IpAddr { std::net::Ipv4Addr::new(192,0,2,n).into() }
     #[test]
     fn reconnect_alias_and_full_table_cannot_reset_debt() {
@@ -96,6 +121,23 @@ mod tests {
         assert_eq!(gate.charge_locked(&mut s, ip(2), t + Duration::from_millis(999)), Err(RateError::TableFull));
         assert_eq!(gate.charge_locked(&mut s, ip(2), t + Duration::from_secs(1)), Ok(()));
         assert_eq!(s.peers.len(), 1);
+    }
+    #[test]
+    fn index_stays_bounded_and_evicts_only_full_entries() {
+        let gate = RequestGate::new(Budget::new(100,100).unwrap(), Budget::new(2,1).unwrap(), 2).unwrap();
+        let mut s = gate.0.state.lock().unwrap();
+        let t = s.global.last;
+        assert!(gate.charge_locked(&mut s, ip(1), t).is_ok());
+        assert!(gate.charge_locked(&mut s, ip(1), t).is_ok());
+        assert!(gate.charge_locked(&mut s, ip(2), t).is_ok());
+        assert_eq!(gate.charge_locked(&mut s, ip(3), t + Duration::from_millis(999)), Err(RateError::TableFull));
+        assert!(gate.charge_locked(&mut s, ip(3), t + Duration::from_secs(1)).is_ok());
+        assert!(s.peers.contains_key(&ip(1)));
+        assert!(!s.peers.contains_key(&ip(2)));
+        assert_eq!(s.expiry.len(), s.peers.len());
+        for (&id, entry) in &s.peers {
+            assert!(s.expiry.contains(&(entry.full_at, id)));
+        }
     }
     #[test]
     fn atomic_debit_fractional_refill_and_regression() {
