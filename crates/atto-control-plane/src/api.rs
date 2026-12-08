@@ -21,7 +21,10 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::require_bearer,
-    ledger::{AuditPage, OperationIntent, OperationRecord, OperationStatus},
+    ledger::{
+        AuditPage, OperationIntent, OperationRecord, OperationStatus,
+        desired_scale::{Decision, DesiredAdmissionError, DesiredScale},
+    },
     runtime::{RuntimeHttpError, RuntimeOperations, RuntimeTarget},
 };
 
@@ -781,6 +784,119 @@ async fn get_operation_by_key(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredScaleUpdate {
+    api_version: u16,
+    expected_revision: i64,
+    replicas: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredScaleReserve {
+    api_version: u16,
+}
+
+fn desired_failure(error: anyhow::Error) -> ApiError {
+    match error.downcast_ref::<DesiredAdmissionError>() {
+        Some(DesiredAdmissionError::RevisionConflict) => ApiError::new(
+            StatusCode::CONFLICT,
+            "desired_revision_conflict",
+            "desired revision changed; inspect before updating",
+            false,
+        ),
+        Some(DesiredAdmissionError::CapacityExhausted) => ApiError::new(
+            StatusCode::CONFLICT,
+            "desired_capacity_exhausted",
+            "desired group capacity exhausted",
+            false,
+        ),
+        None => ledger_failure(error),
+    }
+}
+
+async fn get_desired_scale(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+) -> Result<Json<DesiredScale>, ApiError> {
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    target(&state, process_id).await?;
+    let ledger = state.ledger.clone();
+    let row = tokio::task::spawn_blocking(move || ledger.desired_scale(process_id, &group))
+        .await
+        .map_err(ledger_failure)?
+        .map_err(desired_failure)?;
+    row.map(Json).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "unknown_desired_scale",
+            "desired scale has not been configured",
+            false,
+        )
+    })
+}
+
+async fn put_desired_scale(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+    Json(request): Json<DesiredScaleUpdate>,
+) -> Result<Json<DesiredScale>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    validate_replica_count(request.replicas).map_err(|e| bad_request(e.to_string()))?;
+    if request.expected_revision < 0 {
+        return Err(bad_request("expected revision must be non-negative"));
+    }
+    target(&state, process_id).await?;
+    let ledger = state.ledger.clone();
+    let row = tokio::task::spawn_blocking(move || {
+        ledger.set_desired_scale(process_id, &group, request.expected_revision, request.replicas)
+    })
+    .await
+    .map_err(ledger_failure)?
+    .map_err(desired_failure)?;
+    Ok(Json(row))
+}
+
+// The operator supplies no snapshot, endpoint, generation or timestamp.
+// Fetch directly from the registered TLS runtime using the configured token.
+async fn reserve_desired_scale(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+    Json(request): Json<DesiredScaleReserve>,
+) -> Result<Json<Decision>, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    let process = target(&state, process_id).await?;
+    if process.endpoint.scheme() != "https"
+        || process.endpoint.host_str().is_none()
+        || !process.endpoint.username().is_empty()
+        || process.endpoint.password().is_some()
+        || process.endpoint.query().is_some()
+        || process.endpoint.fragment().is_some()
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "authenticated_runtime_required",
+            "reservation requires a registered HTTPS runtime",
+            false,
+        ));
+    }
+    let snapshot = state.runtime.snapshot(&process).await.map_err(runtime_failure)?;
+    let snapshot = validate_snapshot(&process, snapshot).map_err(|message| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "invalid_runtime_snapshot", message, false)
+    })?;
+    let ledger = state.ledger.clone();
+    let decision = tokio::task::spawn_blocking(move || {
+        ledger.reserve_desired_scale(process_id, &group, &snapshot)
+    })
+    .await
+    .map_err(ledger_failure)?
+    .map_err(desired_failure)?;
+    Ok(Json(decision))
+}
+
 async fn list_audit_events(
     State(state): State<AppState>,
     Query(query): Query<AuditEventsQuery>,
@@ -814,6 +930,14 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
             "/processes/{process_id}/actors/{actor_id}/restart",
             post(restart_actor),
         )
+        .route(
+            "/processes/{process_id}/groups/{group}/desired-scale",
+            get(get_desired_scale).put(put_desired_scale),
+        )
+        .route(
+            "/processes/{process_id}/groups/{group}/desired-scale/reserve",
+            post(reserve_desired_scale),
+        )
         .route("/operations/{operation_id}", get(get_operation))
         .route("/operations/by-key/{key}", get(get_operation_by_key))
         .route("/audit/events", get(list_audit_events))
@@ -833,6 +957,56 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn desired_scale_api_requires_auth_and_cas_and_refuses_caller_snapshots() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let process = Uuid::new_v4();
+        let mut registry = crate::runtime::RuntimeRegistry::default();
+        registry
+            .insert(RuntimeTarget::new(
+                process,
+                url::Url::parse("http://127.0.0.1:1/").unwrap(),
+                "runtime-fixture-token".to_owned(),
+            ))
+            .unwrap();
+        let state = AppState::new(
+            registry,
+            crate::runtime::HttpRuntimeClient::new(std::time::Duration::from_secs(1)).unwrap(),
+            crate::ledger::OperationLedger::open_in_memory().unwrap(),
+        );
+        let app = router(state.clone(), std::sync::Arc::from("fixture-token"));
+        let path = format!("/api/v2/processes/{process}/groups/workers/desired-scale");
+        for (method, suffix, auth, body, expected) in [
+            ("PUT", "", false, r#"{"api_version":2,"expected_revision":0,"replicas":3}"#, StatusCode::UNAUTHORIZED),
+            ("GET", "", true, "", StatusCode::NOT_FOUND),
+            ("PUT", "", true, r#"{"api_version":2,"expected_revision":0,"replicas":3}"#, StatusCode::OK),
+            ("PUT", "", true, r#"{"api_version":2,"expected_revision":0,"replicas":4}"#, StatusCode::CONFLICT),
+            ("GET", "", true, "", StatusCode::OK),
+            ("POST", "/reserve", true, r#"{"api_version":2,"snapshot":{}}"#, StatusCode::UNPROCESSABLE_ENTITY),
+            ("POST", "/reserve", true, r#"{"api_version":2}"#, StatusCode::CONFLICT),
+        ] {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(format!("{path}{suffix}"))
+                .header("content-type", "application/json");
+            if auth {
+                request = request.header("authorization", "Bearer fixture-token");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let row = state.ledger.desired_scale(process, "workers").unwrap().unwrap();
+        assert_eq!((row.revision, row.replicas), (1, 3));
+        assert!(row.pending.is_none());
+        assert_eq!(state.ledger.list_audit(None, 10).unwrap().events.len(), 1);
+    }
 
     #[tokio::test]
     async fn operation_lookup_by_key_is_authenticated_and_read_only() {

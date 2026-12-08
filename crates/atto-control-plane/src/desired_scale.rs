@@ -24,12 +24,32 @@ pub struct DesiredScale {
     pub pending: Option<Reservation>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "decision", content = "reservation", rename_all = "snake_case")]
 pub enum Decision {
     ObserveOnly,
     Recover(Reservation),
     Reserved(Reservation),
 }
+
+pub const MAX_DESIRED_GROUPS: i64 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesiredAdmissionError {
+    RevisionConflict,
+    CapacityExhausted,
+}
+
+impl std::fmt::Display for DesiredAdmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RevisionConflict => f.write_str("desired revision conflict"),
+            Self::CapacityExhausted => f.write_str("desired group capacity exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for DesiredAdmissionError {}
 
 pub(super) fn initialize(connection: &Connection) -> Result<()> {
     connection.execute_batch(
@@ -149,7 +169,19 @@ impl OperationLedger {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load(&tx, process, group)?;
         let revision = current.as_ref().map_or(0, |row| row.revision);
-        ensure!(revision == expected_revision, "desired revision conflict");
+        if revision != expected_revision {
+            return Err(DesiredAdmissionError::RevisionConflict.into());
+        }
+        if current.is_none() {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM desired_scale_v1",
+                [],
+                |row| row.get(0),
+            )?;
+            if count >= MAX_DESIRED_GROUPS {
+                return Err(DesiredAdmissionError::CapacityExhausted.into());
+            }
+        }
         let next = revision.checked_add(1).context("desired revision exhausted")?;
         tx.execute(
             "INSERT INTO desired_scale_v1(process_id,group_name,revision,replicas)
@@ -159,6 +191,19 @@ impl OperationLedger {
             params![process.to_string(), group, next, replicas],
         )?;
         let row = load(&tx, process, group)?.context("desired row missing")?;
+        super::insert_event(
+            &tx,
+            None,
+            "shared-token:local-operator",
+            "desired_scale.set",
+            &format!("process:{process}/group:{group}"),
+            "recorded",
+            None,
+            None,
+            None,
+            &format!("Desired revision {next}, replicas {replicas}"),
+            super::now_ms()?,
+        )?;
         tx.commit()?;
         Ok(row)
     }
@@ -201,6 +246,19 @@ impl OperationLedger {
             params![serde_json::to_string(&ticket)?, process.to_string(), group],
         )?;
         ensure!(changed == 1, "reservation publication conflict");
+        super::insert_event(
+            &tx,
+            None,
+            "shared-token:local-operator",
+            "desired_scale.reserve",
+            &format!("process:{process}/group:{group}"),
+            "reserved_not_dispatched",
+            None,
+            None,
+            None,
+            &format!("Reserved desired revision {}", row.revision),
+            super::now_ms()?,
+        )?;
         tx.commit()?;
         Ok(Decision::Reserved(ticket))
     }
@@ -271,6 +329,19 @@ impl OperationLedger {
             ],
         )?;
         ensure!(changed == 1, "reservation settlement conflict");
+        super::insert_event(
+            &tx,
+            Some(record.operation_id),
+            "shared-token:local-operator",
+            "desired_scale.settle",
+            &format!("process:{process}/group:{group}"),
+            "settled",
+            None,
+            None,
+            None,
+            &format!("Settled desired revision {}", ticket.revision),
+            super::now_ms()?,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -319,6 +390,38 @@ mod tests {
             }],
             accounting_consistent: true,
         }
+    }
+
+    #[test]
+    fn capacity_refuses_new_rows_but_allows_existing_revision_updates() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        {
+            let mut connection = ledger.lock().unwrap();
+            let tx = connection.transaction().unwrap();
+            for i in 0..MAX_DESIRED_GROUPS {
+                tx.execute(
+                    "INSERT INTO desired_scale_v1(process_id,group_name,revision,replicas)
+                     VALUES(?1,?2,1,1)",
+                    params![process.to_string(), format!("group-{i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let error = ledger
+            .set_desired_scale(process, "overflow", 0, 2)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<DesiredAdmissionError>(),
+            Some(&DesiredAdmissionError::CapacityExhausted)
+        );
+        assert!(ledger.desired_scale(process, "overflow").unwrap().is_none());
+        assert_eq!(
+            ledger.set_desired_scale(process, "group-0", 1, 2).unwrap().revision,
+            2
+        );
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 1);
     }
 
     #[test]
