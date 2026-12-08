@@ -8,6 +8,7 @@ pub mod durable_acceptor;
 pub mod ledger;
 pub mod phase_one;
 pub mod quorum_acceptor;
+pub mod quorum_admission;
 pub mod quorum_wire;
 pub mod quorum_stream;
 pub mod runtime;
