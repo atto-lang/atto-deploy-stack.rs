@@ -774,6 +774,17 @@ async fn get_operation(
     })
 }
 
+// Blocking work retains its permit even if the waiting HTTP future is dropped.
+async fn slot_blocking<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(tokio::sync::OwnedSemaphorePermit, T), ApiError> {
+    tokio::task::spawn_blocking(move || {
+        let result = work();
+        (permit, result)
+    }).await.map_err(ledger_failure)
+}
+
 /// Explicit authenticated poll; ordinary GET remains read-only.
 async fn reconcile_operation(
     State(state): State<AppState>,
@@ -783,8 +794,8 @@ async fn reconcile_operation(
         ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy", "reconciliation capacity exhausted", true)
     })?;
     let ledger = state.ledger.clone();
-    let current = tokio::task::spawn_blocking(move || ledger.get_operation(operation_id))
-        .await.map_err(ledger_failure)?.map_err(ledger_failure)?
+    let (permit, lookup) = slot_blocking(permit, move || ledger.get_operation(operation_id)).await?;
+    let current = lookup.map_err(ledger_failure)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_operation", "unknown operation ID", false))?;
     if matches!(&current.status, OperationStatus::Converged | OperationStatus::Failed) {
         return Ok(Json(current));
@@ -818,8 +829,8 @@ async fn recover_operation(
         ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy", "reconciliation capacity exhausted", true)
     })?;
     let ledger = state.ledger.clone();
-    let current = tokio::task::spawn_blocking(move || ledger.get_operation(operation_id))
-        .await.map_err(ledger_failure)?.map_err(ledger_failure)?
+    let (permit, lookup) = slot_blocking(permit, move || ledger.get_operation(operation_id)).await?;
+    let current = lookup.map_err(ledger_failure)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_operation", "unknown operation ID", false))?;
     if current.status != OperationStatus::Pending {
         return Ok(Json(current));
@@ -1004,14 +1015,14 @@ async fn dispatch_desired_scale(
         return Err(ApiError::new(StatusCode::CONFLICT, "authenticated_runtime_required",
             "dispatch requires a registered HTTPS runtime", false));
     }
-    let _permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
         ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy",
             "reconciliation capacity exhausted", true)
     })?;
     let ledger = state.ledger.clone();
     let lookup_group = group.clone();
-    let ticket = tokio::task::spawn_blocking(move || ledger.desired_scale(process_id, &lookup_group))
-        .await.map_err(ledger_failure)?.map_err(desired_failure)?
+    let (permit, lookup) = slot_blocking(permit, move || ledger.desired_scale(process_id, &lookup_group)).await?;
+    let ticket = lookup.map_err(desired_failure)?
         .and_then(|row| row.pending)
         .filter(|ticket| ticket.request.idempotency_key == request.idempotency_key)
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "reservation_required",
@@ -1032,13 +1043,19 @@ async fn dispatch_desired_scale(
     let claim_group = group.clone();
     let key = ticket.request.idempotency_key;
     let revision = ticket.revision;
-    let (request, operation, duplicate) = tokio::task::spawn_blocking(move || {
+    let (permit, claim) = slot_blocking(permit, move || {
         ledger.record_reserved_scale_intent(process_id, &claim_group, key, revision, &snapshot)
-    }).await.map_err(ledger_failure)?.map_err(desired_failure)?;
+    }).await?;
+    let (request, operation, duplicate) = claim.map_err(desired_failure)?;
     if duplicate {
         return replay_mutation(&operation).map(Json);
     }
-    send_scale_intent(&state, &process, &group, &request, operation).await
+    // Once admitted, complete the single network attempt and its ledger write
+    // even if the HTTP client disconnects. The bounded worker owns the slot.
+    tokio::spawn(async move {
+        let _permit = permit;
+        send_scale_intent(&state, &process, &group, &request, operation).await
+    }).await.map_err(ledger_failure)?
 }
 
 /// Settle the exact durable reservation using a new server-fetched snapshot.
@@ -1145,6 +1162,28 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_lookup_does_not_release_slot_before_blocking_work_finishes() {
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(slot_blocking(permit, move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        started_rx.await.unwrap();
+        task.abort();
+        assert!(task.await.is_err());
+        assert_eq!(slots.available_permits(), 0);
+        release_tx.send(()).unwrap();
+        let restored = tokio::time::timeout(
+            std::time::Duration::from_secs(2), slots.clone().acquire_owned(),
+        ).await.unwrap().unwrap();
+        drop(restored);
+        assert_eq!(slots.available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn pending_scale_duplicate_does_not_reach_runtime() {
