@@ -331,6 +331,60 @@ mod tests {
         assert_eq!(registry.list().await.len(), 1);
     }
 
+    // Use an actual loopback HTTP response with no Content-Length; the
+    // bounded decoder must reject oversized success and error responses.
+    #[tokio::test]
+    async fn chunked_http_response_limit_is_enforced() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for status in ["200 OK", "503 Service Unavailable"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                socket
+                    .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = socket.read(&mut request).unwrap();
+                let headers = format!(
+                    "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(headers.as_bytes()).unwrap();
+                let chunk = vec![b' '; MAX_RUNTIME_RESPONSE_BYTES / 4];
+                for _ in 0..5 {
+                    if write!(socket, "{:x}\r\n", chunk.len()).is_err()
+                        || socket.write_all(&chunk).is_err()
+                        || socket.write_all(b"\r\n").is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = socket.write_all(b"0\r\n\r\n");
+            });
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap();
+            let response = client
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .unwrap();
+            assert!(response.content_length().is_none());
+            let error = decode_response::<serde_json::Value>(response)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("exceeds byte limit"));
+            server.join().unwrap();
+        }
+    }
+
     #[test]
     fn response_accumulation_is_bounded_and_failure_atomic() {
         let mut body = vec![1, 2];
