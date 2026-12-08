@@ -1024,6 +1024,40 @@ async fn dispatch_desired_scale(
     scale_group(State(state), Path((process_id, group)), Json(ticket.request)).await
 }
 
+/// Settle the exact durable reservation using a new server-fetched snapshot.
+async fn settle_desired_scale(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+    Json(request): Json<DesiredScaleDispatch>,
+) -> Result<StatusCode, ApiError> {
+    validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
+    validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
+    validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
+    let process = target(&state, process_id).await?;
+    if process.endpoint.scheme() != "https" {
+        return Err(ApiError::new(StatusCode::CONFLICT, "authenticated_runtime_required",
+            "settlement requires a registered HTTPS runtime", false));
+    }
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy",
+            "reconciliation capacity exhausted", true)
+    })?;
+    let snapshot = state.runtime.snapshot(&process).await.map_err(|_| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "runtime_snapshot_unavailable",
+            "runtime snapshot unavailable", true)
+    })?;
+    let snapshot = validate_snapshot(&process, snapshot).map_err(|_| {
+        ApiError::new(StatusCode::BAD_GATEWAY, "invalid_runtime_snapshot",
+            "runtime snapshot invalid", false)
+    })?;
+    let ledger = state.ledger.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        ledger.settle_desired_scale(process_id, &group, request.idempotency_key, &snapshot)
+    }).await.map_err(ledger_failure)?.map_err(desired_failure)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_audit_events(
     State(state): State<AppState>,
     Query(query): Query<AuditEventsQuery>,
@@ -1068,6 +1102,10 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
         .route(
             "/processes/{process_id}/groups/{group}/desired-scale/dispatch",
             post(dispatch_desired_scale),
+        )
+        .route(
+            "/processes/{process_id}/groups/{group}/desired-scale/settle",
+            post(settle_desired_scale),
         )
         .route("/operations/{operation_id}", get(get_operation))
         .route("/operations/{operation_id}/reconcile", post(reconcile_operation))
@@ -1156,6 +1194,8 @@ mod tests {
             ("POST", "/reserve", true, r#"{"api_version":2,"snapshot":{}}"#, StatusCode::UNPROCESSABLE_ENTITY),
             ("POST", "/reserve", true, r#"{"api_version":2}"#, StatusCode::CONFLICT),
             ("POST", "/dispatch", true, r#"{"api_version":2,"idempotency_key":"00000000-0000-0000-0000-000000000001"}"#, StatusCode::CONFLICT),
+            ("POST", "/settle", true, r#"{"api_version":2,"idempotency_key":"00000000-0000-0000-0000-000000000001"}"#, StatusCode::CONFLICT),
+            ("POST", "/settle", false, r#"{"api_version":2,"idempotency_key":"00000000-0000-0000-0000-000000000001"}"#, StatusCode::UNAUTHORIZED),
         ] {
             let mut request = Request::builder()
                 .method(method)
