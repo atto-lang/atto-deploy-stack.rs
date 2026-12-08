@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "scope": "authority-mediated logical effects only",
+  "backends": [
+    "java",
+    "rs",
+    "llvm",
+    "net",
+    "cranelift",
+    "wasm",
+    "js",
+    "forge",
+    "wasmtime"
+  ],
+  "required_cases": [
+    {
+      "id": "first-execution",
+      "expected": "PASS"
+    },
+    {
+      "id": "same-payload-retry",
+      "expected": "PASS"
+    },
+    {
+      "id": "conflicting-payload",
+      "expected": "PASS"
+    },
+    {
+      "id": "source-fenced-before-activation",
+      "expected": "PASS"
+    },
+    {
+      "id": "destination-pending",
+      "expected": "PASS"
+    },
+    {
+      "id": "wrong-epoch-activation",
+      "expected": "PASS"
+    },
+    {
+      "id": "wrong-owner-activation",
+      "expected": "PASS"
+    },
+    {
+      "id": "cross-owner-receipt",
+      "expected": "PASS"
+    },
+    {
+      "id": "two-hop-receipt",
+      "expected": "PASS"
+    },
+    {
+      "id": "rollback-source",
+      "expected": "PASS"
+    },
+    {
+      "id": "unprovisioned-clone",
+      "expected": "PASS"
+    },
+    {
+      "id": "partition-fail-closed",
+      "expected": "PASS"
+    },
+    {
+      "id": "replayed-activation",
+      "expected": "PASS"
+    },
+    {
+      "id": "epoch-exhaustion",
+      "expected": "PASS"
+    }
+  ],
+  "assumptions": [
+    "linearizable authority outside rollback domain",
+    "authenticated session identity not cloned or stolen",
+    "effect and receipt atomically committed",
+    "unreachable authority fails closed"
+  ],
+  "execution": {
+    "reference": "PASS",
+    "production_backends": "NOT_EXECUTED"
+  },
+  "notes": "Implement adapters against the reference scenarios; report actual runtime outputs and exact-head executed CI. Do not interpret reference success as compiler parity."
+}
