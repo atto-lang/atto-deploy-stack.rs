@@ -20,6 +20,7 @@ MODELS = {
     'BallotAllocation.smt2': ['unsat'] * 8 + ['sat'] * 3,
     'PhaseOne.smt2': ['unsat','sat','unsat','unsat','sat','sat','unsat','sat'],
     'SignedDecision.smt2': ['unsat'] * 8 + ['sat'] * 4,
+    'DecisionRecovery.smt2': ['unsat'] * 8 + ['sat'] * 4,
 }
 
 
