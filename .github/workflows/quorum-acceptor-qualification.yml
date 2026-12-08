@@ -25,6 +25,8 @@ jobs:
           git rev-parse HEAD 'HEAD^{tree}'
       - uses: dtolnay/rust-toolchain@stable
       - run: python3 formal/durable_quorum_v9_reference.py
+      - run: python3 formal/verify_scoped_acceptor_v21.py
+      - run: node formal/verify_scoped_acceptor_v21.mjs
       - run: node formal/verify_async_quorum.mjs
       - run: node formal/verify_async_quorum_durable.mjs
       - run: python3 formal/durable_ballot_v10_reference.py
