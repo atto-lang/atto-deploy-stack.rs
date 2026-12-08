@@ -3,6 +3,8 @@
 //! Wire compatibility is explicit: clients send `api_version`, and runtimes
 //! reject unsupported versions rather than silently misinterpreting commands.
 
+pub mod reconciliation;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

@@ -26,6 +26,7 @@ jobs:
           python3 formal/verify_actor_observability.py
           python3 formal/verify_operation_ledger_v2.py
           node formal/verify_topology_graph.mjs
+          node formal/verify_supervisor_reconciliation.mjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
