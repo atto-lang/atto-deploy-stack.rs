@@ -96,6 +96,7 @@ pub struct HttpRuntimeClient {
 impl HttpRuntimeClient {
     pub fn new(timeout: Duration) -> anyhow::Result<Self> {
         let client = Client::builder()
+            .no_proxy()
             .timeout(timeout)
             .connect_timeout(timeout)
             // Runtime endpoints are configured by operators, but a redirect
