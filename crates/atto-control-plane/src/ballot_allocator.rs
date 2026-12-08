@@ -2,7 +2,8 @@
 //! proposer IDs must be assigned by an external authority and never reused
 //! within a single-slot acceptor domain. Restoring an old store is NOT safe.
 //! Phase 1 may use an allocated ballot. Phase 2 MUST use a successfully bound
-//! proposal only; this module does not validate the phase-1 quorum.
+//! proposal only. The verifier supplied to bind_from_quorum is a trusted
+//! transport boundary, not a built-in cryptographic authenticator.
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{path::Path, time::Duration};
@@ -109,7 +110,22 @@ impl BallotAllocator {
     /// Same-value replay is safe; conflicting and superseded ballots are rejected.
     /// Older bindings may be discarded because their ballots can never be reused.
     /// The caller must first validate a phase-1 quorum and choose its safe value.
-    pub fn bind(&mut self, ballot: u64, value: [u8; 32]) -> Result<BoundProposal> {
+    pub fn bind_from_quorum(
+        &mut self,
+        membership: &crate::phase_one::Membership,
+        ballot: u64,
+        fresh: [u8; 32],
+        replies: &[crate::phase_one::Promise],
+        verify: impl FnMut(&crate::phase_one::Promise) -> bool,
+    ) -> Result<BoundProposal> {
+        ensure!(membership.domain() == self.domain, "quorum domain mismatch");
+        let value = membership
+            .select(ballot, fresh, replies, verify)
+            .map_err(|e| anyhow::anyhow!("phase-one rejection: {e:?}"))?;
+        self.bind(ballot, value)
+    }
+
+    fn bind(&mut self, ballot: u64, value: [u8; 32]) -> Result<BoundProposal> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (last, bound) = Self::read(&tx, self.domain, self.proposer)?;
         ensure!(ballot != 0 && ballot == last, "ballot is not current");
@@ -181,6 +197,27 @@ mod tests {
         assert!(BallotAllocator::open(&path, [1; 16], 7).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(BallotAllocator::open(&path, [1; 16], 7).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quorum_binding_selects_prior_value_and_rejects_failed_verification() {
+        use crate::{phase_one::{Membership, Promise}, quorum_acceptor::Accepted};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
+        let path = dir.path().join("quorum.sqlite");
+        let domain = [1; 16];
+        let mut store = BallotAllocator::provision(&path, domain, 7).unwrap();
+        let membership = Membership::new(domain, &[[1;16], [2;16], [3;16]]).unwrap();
+        let ballot = store.allocate(65543).unwrap();
+        let replies = [
+            Promise { domain, member: [1;16], ballot, accepted: Some(Accepted { ballot: 65543, value: [8;32] }) },
+            Promise { domain, member: [2;16], ballot, accepted: None },
+        ];
+        assert!(store.bind_from_quorum(&membership, ballot, [9;32], &replies, |_| false).is_err());
+        let committed = store.bind_from_quorum(&membership, ballot, [9;32], &replies, |_| true).unwrap();
+        assert_eq!(committed.value(), [8;32]);
+        assert!(store.bind_from_quorum(&membership, ballot, [9;32], &replies[..1], |_| true).is_err());
     }
 
     #[cfg(unix)]
