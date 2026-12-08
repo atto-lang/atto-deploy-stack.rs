@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "topology": "hybrid",
+  "groups": [
+    {
+      "name": "api",
+      "process_id": "00000000-0000-4000-8000-000000000001",
+      "state_model": "stateless",
+      "replicas": 1,
+      "memory_limit_bytes_per_actor": 1048576,
+      "dependencies": [
+        "store"
+      ]
+    },
+    {
+      "name": "store",
+      "process_id": "00000000-0000-4000-8000-000000000002",
+      "state_model": "stateless",
+      "replicas": 1,
+      "memory_limit_bytes_per_actor": 1048576,
+      "dependencies": []
+    },
+    {
+      "name": "worker",
+      "process_id": "00000000-0000-4000-8000-000000000001",
+      "state_model": "stateless",
+      "replicas": 1,
+      "memory_limit_bytes_per_actor": 1048576,
+      "dependencies": []
+    }
+  ]
+}
