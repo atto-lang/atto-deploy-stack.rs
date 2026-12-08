@@ -43,6 +43,7 @@ jobs:
       - run: python3 formal/verify_scale_crash.py
       - run: node formal/verify_atomic_ownership_batch.mjs
       - run: python3 formal/verify_desired_capacity.py
+      - run: python3 formal/verify_reservation_intent.py
       - run: node formal/verify_runtime_receipt_replay.mjs
       - run: node formal/verify_actor_query_admission.mjs
       - name: Install native Z3 solver
