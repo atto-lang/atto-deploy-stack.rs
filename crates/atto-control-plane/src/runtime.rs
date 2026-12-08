@@ -172,24 +172,32 @@ async fn read_bounded_response(mut response: reqwest::Response) -> anyhow::Resul
     Ok(body)
 }
 
+// An unstructured intermediary response is not proof that a mutation failed.
+fn decode_runtime_error(status: reqwest::StatusCode, body: &[u8]) -> RuntimeHttpError {
+    let error = serde_json::from_slice::<RuntimeError>(body)
+        .ok()
+        .filter(|error| !error.code.trim().is_empty())
+        .unwrap_or_else(|| RuntimeError {
+            code: "invalid_runtime_error".to_owned(),
+            message: format!("runtime returned HTTP {status} without a valid error body"),
+            retryable: true,
+        });
+    RuntimeHttpError {
+        status: status.as_u16(),
+        code: error.code,
+        message: error.message,
+        // Timeout and throttling responses do not establish non-admission.
+        retryable: error.retryable || matches!(status.as_u16(), 408 | 429),
+    }
+}
+
 async fn decode_response<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> anyhow::Result<T> {
     let status = response.status();
     let body = read_bounded_response(response).await?;
     if !status.is_success() {
-        let error =
-            serde_json::from_slice::<RuntimeError>(&body).unwrap_or_else(|_| RuntimeError {
-                code: "invalid_runtime_error".to_owned(),
-                message: format!("runtime returned HTTP {status} without a valid error body"),
-                retryable: status.is_server_error(),
-            });
-        return Err(anyhow::Error::new(RuntimeHttpError {
-            status: status.as_u16(),
-            code: error.code,
-            message: error.message,
-            retryable: error.retryable,
-        }));
+        return Err(anyhow::Error::new(decode_runtime_error(status, &body)));
     }
     serde_json::from_slice::<T>(&body).context("decode runtime response")
 }
@@ -292,6 +300,35 @@ impl RuntimeOperations for HttpRuntimeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_client_errors_never_establish_non_admission() {
+        for status in [400, 401, 403, 404, 409, 422] {
+            for body in [
+                b"".as_slice(),
+                b"<html>proxy error</html>",
+                b"{}",
+                b"{\"code\":\"\",\"message\":\"empty\",\"retryable\":false}",
+            ] {
+                let error =
+                    decode_runtime_error(reqwest::StatusCode::from_u16(status).unwrap(), body);
+                assert!(error.retryable);
+                assert_eq!(error.code, "invalid_runtime_error");
+            }
+        }
+    }
+
+    #[test]
+    fn timeout_and_throttling_remain_retryable_even_with_terminal_hint() {
+        let body = br#"{"code":"rejected","message":"not accepted","retryable":false}"#;
+        for status in [408, 429] {
+            let error = decode_runtime_error(reqwest::StatusCode::from_u16(status).unwrap(), body);
+            assert!(error.retryable);
+        }
+        let conflict = decode_runtime_error(reqwest::StatusCode::CONFLICT, body);
+        assert!(!conflict.retryable);
+        assert_eq!(conflict.code, "rejected");
+    }
 
     #[tokio::test]
     async fn registry_rejects_nil_and_over_capacity_without_mutation() {
