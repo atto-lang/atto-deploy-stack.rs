@@ -7,6 +7,8 @@ on:
       - 'crates/atto-control-plane/src/phase_one.rs'
       - 'crates/atto-control-plane/src/quorum_wire.rs'
       - 'crates/atto-control-plane/src/quorum_stream.rs'
+      - 'crates/atto-control-plane/src/quorum_admission.rs'
+      - 'formal/*admission*v27*'
       - 'formal/*stream*v26*'
       - 'Cargo.toml'
       - 'formal/*wire*v25*'
@@ -46,6 +48,8 @@ jobs:
       - run: node formal/verify_decision_v24.mjs
       - run: node formal/verify_quorum_wire_v25.mjs
       - run: node formal/verify_stream_admission_v26.mjs
+      - run: node formal/verify_connection_admission_v27.mjs
+      - run: python3 formal/verify_connection_admission_v27.py
       - run: '"$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_quorum_stream_v26.py'
       - name: Compile and execute standalone wire Wasm reference
         run: |
@@ -62,3 +66,4 @@ jobs:
       - run: cargo test -p atto-control-plane --lib phase_one -- --nocapture
       - run: cargo test -p atto-control-plane --lib quorum_wire -- --nocapture
       - run: cargo test -p atto-control-plane --lib quorum_stream -- --nocapture
+      - run: cargo test -p atto-control-plane --lib quorum_admission -- --nocapture
