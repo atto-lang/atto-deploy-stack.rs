@@ -119,8 +119,7 @@ impl BallotAllocator {
     pub fn allocate_prepare(&mut self, membership: &Membership, key: &Ed25519KeyPair, observed_floor: u64) -> Result<SignedPrepare> {
         ensure!(membership.domain() == self.domain && membership.fingerprint() == self.roster, "prepare membership mismatch");
         // Validate key before consuming a ballot.
-        membership.sign_prepare((1u64 << 16) | u64::from(self.proposer), key)
-            .map_err(|e| anyhow::anyhow!("proposer key rejected: {e:?}"))?;
+        ensure!(membership.matches_proposer(self.proposer, key), "proposer key rejected");
         let ballot = self.allocate(observed_floor)?;
         membership.sign_prepare(ballot, key).map_err(|e| anyhow::anyhow!("prepare signing rejected: {e:?}"))
     }
@@ -252,6 +251,23 @@ mod tests {
         let reordered = test_membership(domain, &[3,1,2]);
         assert!(BallotAllocator::open(&path, &reordered, 7).is_ok());
         assert!(store.bind_from_quorum(&membership, ballot, [9;32], &replies[..1]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_prepare_uses_durable_current_ballot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700)).unwrap();
+        let path = dir.path().join("signed.sqlite");
+        let m = roster([1;16]);
+        let mut a = BallotAllocator::provision(&path, &m, 7).unwrap();
+        assert!(a.allocate_prepare(&m, &crate::phase_one::test_proposer_key(8), 0).is_err());
+        let request = a.allocate_prepare(&m, &crate::phase_one::test_proposer_key(7), 0).unwrap();
+        assert_eq!(request.ballot, 65543);
+        assert!(m.verify_prepare(&request));
+        drop(a);
+        let mut a = BallotAllocator::open(&path, &m, 7).unwrap();
+        assert!(a.allocate_prepare(&m, &crate::phase_one::test_proposer_key(7), 0).unwrap().ballot > request.ballot);
     }
 
     #[cfg(unix)]
