@@ -8,6 +8,7 @@ pub mod durable_acceptor;
 pub mod ledger;
 pub mod phase_one;
 pub mod quorum_acceptor;
+pub mod signed_acceptor;
 pub mod runtime;
 pub mod ui;
 
