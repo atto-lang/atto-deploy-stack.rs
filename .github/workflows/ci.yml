@@ -34,6 +34,8 @@ jobs:
           node formal/verify_runtime_rejection_policy.mjs
           node formal/verify_restart_admission.mjs
           node formal/verify_desired_scale_settlement.mjs
+          node formal/verify_reservation_recovery.mjs
+          node formal/verify_scale_settlement.mjs
           node formal/verify_topology_migration.mjs
           python3 formal/verify_reconciliation_sqlite.py
           python3 -O formal/verify_reconciliation_sqlite.py
