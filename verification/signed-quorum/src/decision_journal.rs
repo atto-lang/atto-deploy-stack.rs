@@ -39,10 +39,10 @@ impl Journal{
         options.open(path)?;
         let mut j=Self::connect(path,roster)?;
         let tx=j.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch("CREATE TABLE enrollment(slot INTEGER PRIMARY KEY CHECK(slot=1),domain BLOB NOT NULL CHECK(length(domain)=16),roster BLOB NOT NULL CHECK(length(roster)=32)) STRICT;
+        tx.execute_batch("CREATE TABLE enrollment(slot INTEGER PRIMARY KEY CHECK(slot=1),domain BLOB NOT NULL CHECK(length(domain)=16),roster BLOB NOT NULL CHECK(length(roster)=32), publication BLOB CHECK(publication IS NULL OR length(publication)=32)) STRICT;
           CREATE TABLE decision(slot INTEGER PRIMARY KEY CHECK(slot=1),ballot BLOB NOT NULL CHECK(length(ballot)=8),value BLOB NOT NULL CHECK(length(value)=32),votes BLOB NOT NULL CHECK(length(votes) BETWEEN 161 AND 2481)) STRICT;
           CREATE TABLE audit(slot INTEGER PRIMARY KEY CHECK(slot=1),digest BLOB NOT NULL CHECK(length(digest)=32)) STRICT;")?;
-        tx.execute("INSERT INTO enrollment VALUES(1,?1,?2)",params![&j.roster.domain[..],&j.roster.digest()[..]])?;
+        tx.execute("INSERT INTO enrollment VALUES(1,?1,?2,NULL)",params![&j.roster.domain[..],&j.roster.digest()[..]])?;
         tx.commit()?;Ok(j)
     }
     fn connect(path:&Path,roster:Roster)->Result<Self>{
@@ -59,18 +59,27 @@ impl Journal{
         let mut j=Self::connect(path,roster)?;j.recover()?;Ok(j)
     }
     fn read(db:&Connection,roster:&Roster)->Result<Option<Certificate>>{
-        let (domain,digest):(Vec<u8>,Vec<u8>)=db.query_row("SELECT domain,roster FROM enrollment WHERE slot=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (domain,digest,marker):(Vec<u8>,Vec<u8>,Option<Vec<u8>>)=db.query_row(
+            "SELECT CASE WHEN typeof(domain)='blob' AND length(domain)=16 THEN domain ELSE NULL END,
+                    CASE WHEN typeof(roster)='blob' AND length(roster)=32 THEN roster ELSE NULL END,
+                    CASE WHEN publication IS NULL THEN NULL WHEN typeof(publication)='blob' AND length(publication)=32 THEN publication ELSE x'00' END
+             FROM enrollment WHERE slot=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        if marker.as_ref().is_some_and(|m|m.len()!=32){return Err("invalid publication marker".into())}
         if domain.as_slice()!=roster.domain||digest.as_slice()!=roster.digest(){return Err("enrollment mismatch".into())}
         type Row=(Vec<u8>,Vec<u8>,Vec<u8>);
-        let row:Option<Row>=db.query_row("SELECT ballot,value,votes FROM decision WHERE slot=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        let audit:Option<Vec<u8>>=db.query_row("SELECT digest FROM audit WHERE slot=1",[],|r|r.get(0)).optional()?;
-        match (row,audit){
-            (None,None)=>Ok(None),
-            (Some((b,v,bytes)),Some(a))=>{
+        let row:Option<Row>=db.query_row("SELECT CASE WHEN typeof(ballot)='blob' AND length(ballot)=8 THEN ballot ELSE NULL END,
+                    CASE WHEN typeof(value)='blob' AND length(value)=32 THEN value ELSE NULL END,
+                    CASE WHEN typeof(votes)='blob' AND length(votes) BETWEEN 161 AND 2481 THEN votes ELSE NULL END
+             FROM decision WHERE slot=1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let audit:Option<Vec<u8>>=db.query_row("SELECT CASE WHEN typeof(digest)='blob' AND length(digest)=32 THEN digest ELSE NULL END FROM audit WHERE slot=1",[],|r|r.get(0)).optional()?;
+        match (row,audit,marker){
+            (None,None,None)=>Ok(None),
+            (Some((b,v,bytes)),Some(a),Some(m))=>{
                 let ballot=u64::from_be_bytes(b.as_slice().try_into()?);let value:Value=v.as_slice().try_into()?;
                 let votes=decode(&bytes,ballot,value)?;
                 let cert=roster.certify(ballot,value,&votes).map_err(|e|format!("invalid persisted certificate: {e:?}"))?;
-                if a.as_slice()!=fingerprint(roster,ballot,value,&bytes){return Err("audit mismatch".into())}
+                let expected=fingerprint(roster,ballot,value,&bytes);
+                if a.as_slice()!=expected || m.as_slice()!=expected{return Err("publication digest mismatch".into())}
                 Ok(Some(cert))
             },
             _=>Err("incomplete publication".into()),
@@ -91,6 +100,8 @@ impl Journal{
         let audit=fingerprint(&self.roster,ballot,value,&encoded);
         tx.execute("INSERT INTO decision VALUES(1,?1,?2,?3)",params![&ballot.to_be_bytes()[..],&value[..],encoded])?;
         tx.execute("INSERT INTO audit VALUES(1,?1)",params![&audit[..]])?;
+        let changed=tx.execute("UPDATE enrollment SET publication=?1 WHERE slot=1 AND publication IS NULL",params![&audit[..]])?;
+        if changed!=1{return Err("publication marker changed or missing".into())}
         tx.commit()?;Ok(Publication::New(cert))
     }
 }
@@ -127,6 +138,49 @@ mod tests{
         let mut bytes=encode(&av);bytes[17]^=1;
         j.db.execute("UPDATE decision SET votes=?1",[bytes]).unwrap();
         assert!(j.recover().is_err());
+    }
+    #[test]fn partial_record_loss_and_bounded_recovery(){
+        // A remaining marker distinguishes missing decision+audit from an empty store.
+        // A full rollback or coordinated alteration of all three records is out of scope.
+        for mask in 1..7 {
+            let d=tempfile::tempdir().unwrap();let p=d.path().join("j.db");
+            let mut j=Journal::provision(&p,roster(9).0).unwrap();
+            let v=[7;32];let av=votes(u64::MAX,v);
+            assert!(matches!(j.publish(u64::MAX,v,&av).unwrap(),Publication::New(_)));
+            if mask&1!=0{j.db.execute("DELETE FROM decision",[]).unwrap();}
+            if mask&2!=0{j.db.execute("DELETE FROM audit",[]).unwrap();}
+            if mask&4!=0{j.db.execute("UPDATE enrollment SET publication=NULL",[]).unwrap();}
+            assert!(j.recover().is_err());
+            assert!(j.publish(1,[8;32],&votes(1,[8;32])).is_err());
+            drop(j);
+            assert!(Journal::open(&p,roster(9).0).is_err());
+        }
+        for (table,column) in [("decision","votes"),("decision","ballot"),("decision","value"),("audit","digest"),("enrollment","publication"),("enrollment","domain"),("enrollment","roster")]{
+            let d=tempfile::tempdir().unwrap();let p=d.path().join("j.db");
+            let mut j=Journal::provision(&p,roster(9).0).unwrap();
+            let v=[7;32];j.publish(1,v,&votes(1,v)).unwrap();
+            j.db.execute_batch("PRAGMA ignore_check_constraints=ON").unwrap();
+            j.db.execute(&format!("UPDATE {table} SET {column}=zeroblob(1048576)"),[]).unwrap();
+            assert!(j.recover().is_err());
+            assert!(j.publish(1,v,&votes(1,v)).is_err());
+        }
+        println!("partial record loss masks: 6; oversized field controls: 7");
+    }
+    #[test]fn marker_failure_is_atomic_and_old_schema_fails_closed(){
+        let d=tempfile::tempdir().unwrap();let p=d.path().join("j.db");
+        let mut j=Journal::provision(&p,roster(9).0).unwrap();
+        j.db.execute_batch("CREATE TRIGGER fail_marker BEFORE UPDATE ON enrollment BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        let v=[7;32];let av=votes(1,v);
+        assert!(j.publish(1,v,&av).is_err());assert!(j.recover().unwrap().is_none());
+        j.db.execute_batch("DROP TRIGGER fail_marker;").unwrap();
+        assert!(matches!(j.publish(1,v,&av).unwrap(),Publication::New(_)));
+        drop(j);
+        let old=d.path().join("old.db");
+        let db=Connection::open(&old).unwrap();
+        db.execute_batch("CREATE TABLE enrollment(slot INTEGER PRIMARY KEY,domain BLOB,roster BLOB);").unwrap();
+        drop(db);
+        assert!(Journal::open(&old,roster(9).0).is_err());
+        assert!(Journal::provision(&old,roster(9).0).is_err());
     }
     #[test]fn concurrent_publication(){
         use std::sync::{Arc,Barrier};
