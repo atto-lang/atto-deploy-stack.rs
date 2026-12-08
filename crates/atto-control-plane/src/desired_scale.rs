@@ -1,0 +1,371 @@
+//! Durable single-group scale reservation; no autonomous provider dispatch.
+use super::{OperationLedger, OperationStatus};
+use anyhow::{Context, Result, ensure};
+use atto_control_protocol::{
+    API_VERSION, GroupStateModel, ProcessSnapshot, ScaleGroupRequest, validate_replica_count,
+    validate_resource_name,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reservation {
+    pub revision: i64,
+    pub request: ScaleGroupRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredScale {
+    pub revision: i64,
+    pub replicas: u32,
+    pub pending: Option<Reservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    ObserveOnly,
+    Recover(Reservation),
+    Reserved(Reservation),
+}
+
+pub(super) fn initialize(connection: &Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS desired_scale_v1 (
+            process_id TEXT NOT NULL,
+            group_name TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK(revision > 0),
+            replicas INTEGER NOT NULL CHECK(replicas BETWEEN 1 AND 100000),
+            pending_json TEXT,
+            PRIMARY KEY(process_id,group_name)
+        );",
+    )?;
+    Ok(())
+}
+
+fn validate_target(process: Uuid, group: &str) -> Result<()> {
+    ensure!(!process.is_nil(), "nil process");
+    validate_resource_name(group)?;
+    Ok(())
+}
+
+fn load(connection: &Connection, process: Uuid, group: &str) -> Result<Option<DesiredScale>> {
+    let row = connection
+        .query_row(
+            "SELECT revision,replicas,pending_json FROM desired_scale_v1
+             WHERE process_id=?1 AND group_name=?2",
+            params![process.to_string(), group],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(revision, replicas, pending)| {
+        let pending: Option<Reservation> = pending
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?;
+        ensure!(revision > 0, "invalid stored desired revision");
+        validate_replica_count(replicas)?;
+        if let Some(ticket) = &pending {
+            ensure!(
+                ticket.revision > 0
+                    && ticket.revision <= revision
+                    && ticket.request.api_version == API_VERSION
+                    && !ticket.request.idempotency_key.is_nil()
+                    && !ticket.request.expected_process_generation.is_nil()
+                    && ticket.request.expected_generation > 0,
+                "invalid stored reservation"
+            );
+            validate_replica_count(ticket.request.desired_replicas)?;
+        }
+        Ok(DesiredScale {
+            revision,
+            replicas,
+            pending,
+        })
+    })
+    .transpose()
+}
+
+fn observed_group<'a>(
+    process: Uuid,
+    group: &str,
+    snapshot: &'a ProcessSnapshot,
+) -> Result<&'a atto_control_protocol::ActorGroupSnapshot> {
+    ensure!(
+        snapshot.api_version == API_VERSION
+            && snapshot.process_id.0 == process
+            && !snapshot.process_generation.is_nil()
+            && snapshot.accounting_consistent,
+        "untrusted or inconsistent observation"
+    );
+    let mut matching = snapshot.groups.iter().filter(|g| g.name == group);
+    let entry = matching.next().context("group not observed")?;
+    ensure!(matching.next().is_none(), "duplicate group observation");
+    ensure!(
+        entry.generation > 0 && entry.state_model == GroupStateModel::Stateless,
+        "only generation-fenced stateless scale is supported"
+    );
+    validate_replica_count(entry.desired_replicas)?;
+    Ok(entry)
+}
+
+impl OperationLedger {
+    pub fn desired_scale(&self, process: Uuid, group: &str) -> Result<Option<DesiredScale>> {
+        validate_target(process, group)?;
+        let connection = self.lock()?;
+        load(&connection, process, group)
+    }
+
+    /// CAS on the desired revision. A newer desired target never overwrites an
+    /// unresolved reservation. Revision zero means create a previously absent row.
+    pub fn set_desired_scale(
+        &self,
+        process: Uuid,
+        group: &str,
+        expected_revision: i64,
+        replicas: u32,
+    ) -> Result<DesiredScale> {
+        validate_target(process, group)?;
+        validate_replica_count(replicas)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = load(&tx, process, group)?;
+        let revision = current.as_ref().map_or(0, |row| row.revision);
+        ensure!(revision == expected_revision, "desired revision conflict");
+        let next = revision.checked_add(1).context("desired revision exhausted")?;
+        tx.execute(
+            "INSERT INTO desired_scale_v1(process_id,group_name,revision,replicas)
+             VALUES(?1,?2,?3,?4)
+             ON CONFLICT(process_id,group_name) DO UPDATE SET
+             revision=excluded.revision, replicas=excluded.replicas",
+            params![process.to_string(), group, next, replicas],
+        )?;
+        let row = load(&tx, process, group)?.context("desired row missing")?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// A reservation is not authorization to dispatch. The caller must use the
+    /// authenticated v2 scale endpoint with this exact request and key, and
+    /// resolve existing reservations before starting another attempt.
+    pub fn reserve_desired_scale(
+        &self,
+        process: Uuid,
+        group: &str,
+        snapshot: &ProcessSnapshot,
+    ) -> Result<Decision> {
+        validate_target(process, group)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = load(&tx, process, group)?.context("desired row missing")?;
+        if let Some(ticket) = row.pending {
+            return Ok(Decision::Recover(ticket));
+        }
+        let observed = observed_group(process, group, snapshot)?;
+        if observed.desired_replicas == row.replicas {
+            return Ok(Decision::ObserveOnly);
+        }
+        let ticket = Reservation {
+            revision: row.revision,
+            request: ScaleGroupRequest {
+                api_version: API_VERSION,
+                desired_replicas: row.replicas,
+                expected_generation: observed.generation,
+                expected_process_generation: snapshot.process_generation,
+                idempotency_key: Uuid::new_v4(),
+            },
+        };
+        tx.execute(
+            "UPDATE desired_scale_v1 SET pending_json=?1
+             WHERE process_id=?2 AND group_name=?3 AND pending_json IS NULL",
+            params![serde_json::to_string(&ticket)?, process.to_string(), group],
+        )?;
+        tx.commit()?;
+        Ok(Decision::Reserved(ticket))
+    }
+
+    /// Settle only from a matching converged ledger record plus a consistent
+    /// observation of the exact process boot and a strictly newer group
+    /// generation. Failed/unknown/accepted operations remain reserved.
+    pub fn settle_desired_scale(
+        &self,
+        process: Uuid,
+        group: &str,
+        key: Uuid,
+        snapshot: &ProcessSnapshot,
+    ) -> Result<()> {
+        validate_target(process, group)?;
+        let observed = observed_group(process, group, snapshot)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = load(&tx, process, group)?.context("desired row missing")?;
+        let ticket = row.pending.context("no pending reservation")?;
+        let request = &ticket.request;
+        ensure!(request.idempotency_key == key, "reservation identity mismatch");
+        ensure!(
+            snapshot.process_generation == request.expected_process_generation
+                && observed.generation > request.expected_generation
+                && observed.desired_replicas == request.desired_replicas
+                && observed.ready_replicas == request.desired_replicas
+                && observed.starting_replicas == 0
+                && observed.failed_replicas == 0,
+            "convergence not observed"
+        );
+        let record = tx
+            .query_row(
+                "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
+                    status,created_at_unix_ms,updated_at_unix_ms,failure_code,
+                    runtime_operation_id,runtime_accepted_at_unix_ms,runtime_message
+                 FROM operations WHERE idempotency_key=?1",
+                [key.to_string()],
+                super::row_to_operation,
+            )
+            .optional()?
+            .context("operation receipt missing")?;
+        let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(request)?));
+        let target = format!(
+            "process:{process}/process-generation:{}/group:{group}",
+            request.expected_process_generation
+        );
+        ensure!(
+            record.status == OperationStatus::Converged
+                && record.runtime_operation_id.is_some_and(|id| !id.is_nil())
+                && record.kind == "scale_group"
+                && record.target == target
+                && record.request_fingerprint == fingerprint,
+            "matching converged receipt required"
+        );
+        tx.execute(
+            "UPDATE desired_scale_v1 SET pending_json=NULL
+             WHERE process_id=?1 AND group_name=?2",
+            params![process.to_string(), group],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atto_control_protocol::{ActorGroupSnapshot, ProcessCpu, ProcessId, ProcessMemory};
+
+    fn snapshot(process: Uuid, boot: Uuid) -> ProcessSnapshot {
+        ProcessSnapshot {
+            api_version: API_VERSION,
+            process_id: ProcessId(process),
+            process_generation: boot,
+            runtime_version: "fixture".into(),
+            sampled_at_unix_ms: 1,
+            uptime_ms: 1,
+            actor_count: 1,
+            running_actor_count: 1,
+            suspended_actor_count: 0,
+            memory: ProcessMemory {
+                rss_bytes: 0,
+                heap_used_bytes: 0,
+                heap_reserved_bytes: 0,
+                allocated_total_bytes: 0,
+                freed_total_bytes: 0,
+                native_bytes: 0,
+                stack_bytes: 0,
+                mailbox_bytes: 0,
+                unattributed_bytes: 0,
+            },
+            cpu: ProcessCpu {
+                user_time_ns: 0,
+                system_time_ns: 0,
+                utilization_percent: None,
+            },
+            groups: vec![ActorGroupSnapshot {
+                name: "workers".into(),
+                desired_replicas: 1,
+                ready_replicas: 1,
+                starting_replicas: 0,
+                failed_replicas: 0,
+                generation: 1,
+                state_model: GroupStateModel::Stateless,
+            }],
+            accounting_consistent: true,
+        }
+    }
+
+    #[test]
+    fn reopen_and_new_revision_preserve_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let process = Uuid::new_v4();
+        let boot = Uuid::new_v4();
+        let observed = snapshot(process, boot);
+        let ticket = {
+            let ledger = OperationLedger::open(&path).unwrap();
+            let row = ledger.set_desired_scale(process, "workers", 0, 2).unwrap();
+            assert_eq!(row.revision, 1);
+            let Decision::Reserved(ticket) = ledger
+                .reserve_desired_scale(process, "workers", &observed)
+                .unwrap()
+            else {
+                panic!("missing reservation");
+            };
+            ticket
+        };
+        let ledger = OperationLedger::open(&path).unwrap();
+        assert!(ledger.set_desired_scale(process, "workers", 0, 3).is_err());
+        let row = ledger.set_desired_scale(process, "workers", 1, 3).unwrap();
+        assert_eq!(row.revision, 2);
+        assert_eq!(row.pending, Some(ticket.clone()));
+        assert_eq!(
+            ledger
+                .reserve_desired_scale(process, "workers", &observed)
+                .unwrap(),
+            Decision::Recover(ticket)
+        );
+    }
+
+    #[test]
+    fn no_reservation_on_invalid_or_already_desired_observation() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        let mut observed = snapshot(process, Uuid::new_v4());
+        ledger.set_desired_scale(process, "workers", 0, 1).unwrap();
+        assert_eq!(
+            ledger
+                .reserve_desired_scale(process, "workers", &observed)
+                .unwrap(),
+            Decision::ObserveOnly
+        );
+        ledger.set_desired_scale(process, "workers", 1, 2).unwrap();
+        observed.accounting_consistent = false;
+        assert!(ledger.reserve_desired_scale(process, "workers", &observed).is_err());
+        observed.accounting_consistent = true;
+        observed.groups[0].state_model = GroupStateModel::Singleton;
+        assert!(ledger.reserve_desired_scale(process, "workers", &observed).is_err());
+        assert!(ledger.desired_scale(process, "workers").unwrap().unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn cannot_settle_without_receipt_or_with_wrong_key() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        let mut observed = snapshot(process, Uuid::new_v4());
+        ledger.set_desired_scale(process, "workers", 0, 2).unwrap();
+        let Decision::Reserved(ticket) = ledger
+            .reserve_desired_scale(process, "workers", &observed)
+            .unwrap()
+        else {
+            panic!("missing reservation");
+        };
+        observed.groups[0].desired_replicas = 2;
+        observed.groups[0].ready_replicas = 2;
+        observed.groups[0].generation = 2;
+        assert!(ledger.settle_desired_scale(process, "workers", Uuid::new_v4(), &observed).is_err());
+        assert!(ledger.settle_desired_scale(process, "workers", ticket.request.idempotency_key, &observed).is_err());
+        assert_eq!(ledger.desired_scale(process, "workers").unwrap().unwrap().pending, Some(ticket));
+    }
+}
