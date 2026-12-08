@@ -1251,12 +1251,45 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_receipt_observations_cannot_commit_conflicting_terminal_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let ledger = OperationLedger::open(&path).unwrap();
+        let identity = ReceiptIdentity {
+            process_id: Uuid::new_v4(),
+            process_generation: Uuid::new_v4(),
+            runtime_operation_id: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4(),
+        };
+        let mut command = intent(identity.idempotency_key);
+        command.target = format!("process:{}/process-generation:{}/group:workers",
+            identity.process_id, identity.process_generation);
+        let id = ledger.record_intent(&command).unwrap().0.operation_id;
+        ledger.accept_runtime_operation(id, identity.runtime_operation_id, 1, "accepted").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [Progress::Converged, Progress::Failed].into_iter().map(|progress| {
+            let db = OperationLedger::open(&path).unwrap();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                db.reconcile_observation(id, true, Observation { identity, sequence: 1, progress })
+            })
+        }).collect();
+        let results: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let record = ledger.get_operation(id).unwrap().unwrap();
+        assert!(matches!(record.status, OperationStatus::Converged | OperationStatus::Failed));
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 3);
+    }
+
+    #[test]
     fn definitive_rejection_cannot_overwrite_receipt() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
         let receipt = Uuid::new_v4();
         ledger.accept_runtime_operation(record.operation_id, receipt, 1, "accepted").unwrap();
-        let after = ledger.record_runtime_rejection(record.operation_id, "rejected", "late rejection").unwrap();
+        assert!(ledger.record_runtime_rejection(record.operation_id, "rejected", "late rejection").is_err());
+        let after = ledger.get_operation(record.operation_id).unwrap().unwrap();
         assert_eq!(after.status, OperationStatus::Accepted);
         assert_eq!(after.runtime_operation_id, Some(receipt));
     }

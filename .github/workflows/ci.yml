@@ -36,6 +36,8 @@ jobs:
           node formal/verify_topology_migration.mjs
           python3 formal/verify_reconciliation_sqlite.py
           python3 -O formal/verify_reconciliation_sqlite.py
+          python3 formal/verify_concurrent_settlement.py
+          python3 -O formal/verify_concurrent_settlement.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
