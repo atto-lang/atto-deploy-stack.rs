@@ -1210,6 +1210,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saturated_mutation_slots_do_not_publish_intent() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let process = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        let request = ScaleGroupRequest {
+            api_version: API_VERSION, desired_replicas: 2, expected_generation: 1,
+            expected_process_generation: Uuid::new_v4(), idempotency_key: key,
+        };
+        let mut registry = crate::runtime::RuntimeRegistry::default();
+        registry.insert(RuntimeTarget::new(process, url::Url::parse("http://127.0.0.1:1/").unwrap(),
+            "fixture-runtime-token".to_owned())).unwrap();
+        let state = AppState::new(registry,
+            crate::runtime::HttpRuntimeClient::new(std::time::Duration::from_secs(1)).unwrap(),
+            crate::ledger::OperationLedger::open_in_memory().unwrap());
+        let permits = state.reconciliation_slots.clone().try_acquire_many_owned(16).unwrap();
+        let response = router(state.clone(), std::sync::Arc::from("fixture-token"))
+            .oneshot(Request::builder().method("POST")
+                .uri(format!("/api/v2/processes/{process}/groups/workers/scale"))
+                .header("authorization", "Bearer fixture-token")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&request).unwrap())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(state.ledger.get_operation_by_key(key).unwrap().is_none());
+        assert!(state.ledger.list_audit(None, 10).unwrap().events.is_empty());
+        drop(permits);
+        assert_eq!(state.reconciliation_slots.available_permits(), 16);
+    }
+
+    #[tokio::test]
     async fn pending_scale_duplicate_does_not_reach_runtime() {
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
