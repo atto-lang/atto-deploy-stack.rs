@@ -612,9 +612,136 @@ pub mod canonical_memory {
         }
     }
 
+    /// Exactly the eight aggregate-eligible categories in the canonical
+    /// memory observation contract. Combined shard reservations and process
+    /// RSS are deliberately excluded from this enum.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum AttributionCategory {
+        PrivateHeap = 0,
+        PrivateShard = 1,
+        SharedShard = 2,
+        SharedMailbox = 3,
+        Output = 4,
+        Native = 5,
+        Stack = 6,
+        ActorUnattributed = 7,
+    }
+
+    /// Compute a total only over explicitly disjoint, supported, distinct
+    /// categories. The caller must substantiate disjointness; this helper
+    /// cannot establish physical allocation provenance.
+    pub fn checked_attributed_total(
+        disjoint: bool,
+        categories: &[(AttributionCategory, MemoryMetric)],
+    ) -> Option<MetricBytes> {
+        if !disjoint || categories.is_empty() || categories.len() > 8 {
+            return None;
+        }
+        let mut seen = 0_u8;
+        let mut total = 0_u64;
+        for &(category, metric) in categories {
+            let bit = 1_u8 << category as u8;
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+            let MemoryMetric::Supported { value } = metric else {
+                return None;
+            };
+            total = total.checked_add(value.get())?;
+            if total > MetricBytes::MAX {
+                return None;
+            }
+        }
+        MetricBytes::try_from(total).ok()
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn aggregate_requires_disjoint_supported_distinct_categories() {
+            use AttributionCategory::*;
+            let zero = MemoryMetric::from_observation(Some(0)).unwrap();
+            let max = MemoryMetric::from_observation(Some(MetricBytes::MAX)).unwrap();
+            let one = MemoryMetric::from_observation(Some(1)).unwrap();
+            let missing = MemoryMetric::from_observation(None).unwrap();
+            assert_eq!(checked_attributed_total(true, &[]), None);
+            assert_eq!(checked_attributed_total(false, &[(PrivateHeap, zero)]), None);
+            assert_eq!(
+                checked_attributed_total(true, &[(PrivateHeap, zero)]).map(MetricBytes::get),
+                Some(0)
+            );
+            assert_eq!(
+                checked_attributed_total(true, &[(PrivateHeap, zero), (PrivateHeap, one)]),
+                None
+            );
+            assert_eq!(
+                checked_attributed_total(true, &[(PrivateHeap, max), (SharedMailbox, one)]),
+                None
+            );
+            assert_eq!(
+                checked_attributed_total(true, &[(Native, missing)]),
+                None
+            );
+            assert_eq!(
+                checked_attributed_total(true, &[(PrivateHeap, max), (SharedMailbox, zero)])
+                    .map(MetricBytes::get),
+                Some(MetricBytes::MAX)
+            );
+        }
+
+        #[test]
+        fn aggregate_matches_wide_integer_reference() {
+            use AttributionCategory::*;
+            let categories = [
+                PrivateHeap, PrivateShard, SharedShard, SharedMailbox, Output, Native, Stack,
+                ActorUnattributed,
+            ];
+            let values = [
+                None, Some(0), Some(1), Some(2), Some(MetricBytes::MAX - 1),
+                Some(MetricBytes::MAX),
+            ];
+            let mut cases = 0;
+            for a in categories {
+                for b in categories {
+                    for c in categories {
+                        for x in values {
+                            for y in values {
+                                for z in values {
+                                    let items = [
+                                        (a, MemoryMetric::from_observation(x).unwrap()),
+                                        (b, MemoryMetric::from_observation(y).unwrap()),
+                                        (c, MemoryMetric::from_observation(z).unwrap()),
+                                    ];
+                                    for disjoint in [false, true] {
+                                        let expected = match (x, y, z) {
+                                            (Some(x), Some(y), Some(z))
+                                                if disjoint && a != b && a != c && b != c =>
+                                            {
+                                                let sum = u128::from(x) + u128::from(y) + u128::from(z);
+                                                (sum <= u128::from(MetricBytes::MAX))
+                                                    .then_some(sum as u64)
+                                            }
+                                            _ => None,
+                                        };
+                                        assert_eq!(
+                                            checked_attributed_total(disjoint, &items)
+                                                .map(MetricBytes::get),
+                                            expected
+                                        );
+                                        cases += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(cases, 221_184);
+        }
 
         #[test]
         fn canonical_values_round_trip_without_precision_loss() {
