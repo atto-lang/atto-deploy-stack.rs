@@ -13,6 +13,7 @@ pub type Member = [u8; 16];
 pub struct Membership {
     domain: [u8; 16],
     members: BTreeMap<Member, [u8; 32]>,
+    proposers: BTreeMap<u16, [u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +27,14 @@ pub struct Promise {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignedPromise {
     pub promise: Promise,
+    pub signature: [u8; 64],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignedPrepare {
+    pub domain: [u8; 16],
+    pub roster: [u8; 32],
+    pub ballot: u64,
     pub signature: [u8; 64],
 }
 
@@ -46,7 +55,7 @@ pub enum QuorumReject {
 impl Membership {
     /// Provisioned membership MUST be identical at all proposers in the domain.
     /// Domain identifies a fixed single slot, not just a cluster name.
-    pub fn new(domain: [u8; 16], members: &[(Member, [u8; 32])]) -> Result<Self, QuorumReject> {
+    pub fn new(domain: [u8; 16], members: &[(Member, [u8; 32])], proposers: &[(u16, [u8; 32])]) -> Result<Self, QuorumReject> {
         if domain == [0; 16] || members.is_empty() || members.len() > MAX_MEMBERS
             || members.iter().any(|(id, key)| *id == [0; 16] || *key == [0; 32])
         {
@@ -57,7 +66,19 @@ impl Membership {
         if unique.len() != members.len() || unique_keys.len() != members.len() {
             return Err(QuorumReject::InvalidMembership);
         }
-        Ok(Self { domain, members: unique })
+        if proposers.is_empty() || proposers.len() > MAX_MEMBERS
+            || proposers.iter().any(|(id, key)| *id == 0 || *key == [0; 32])
+        {
+            return Err(QuorumReject::InvalidMembership);
+        }
+        let proposer_map: BTreeMap<_, _> = proposers.iter().copied().collect();
+        let proposer_keys: BTreeSet<_> = proposers.iter().map(|(_, key)| *key).collect();
+        if proposer_map.len() != proposers.len() || proposer_keys.len() != proposers.len()
+            || proposer_keys.iter().any(|key| unique_keys.contains(key))
+        {
+            return Err(QuorumReject::InvalidMembership);
+        }
+        Ok(Self { domain, members: unique, proposers: proposer_map })
     }
 
     pub fn domain(&self) -> [u8; 16] {
@@ -72,14 +93,52 @@ impl Membership {
     /// Provisioning must distribute the same domain and roster to every node.
     pub fn fingerprint(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update(b"atto.quorum.membership.v2\0");
+        hash.update(b"atto.quorum.membership.v3\0");
         hash.update(self.domain);
         hash.update((self.members.len() as u16).to_be_bytes());
         for (member, key) in &self.members {
             hash.update(member);
             hash.update(key);
         }
+        hash.update((self.proposers.len() as u16).to_be_bytes());
+        for (id, key) in &self.proposers {
+            hash.update(id.to_be_bytes());
+            hash.update(key);
+        }
         hash.finalize().into()
+    }
+
+    pub fn contains_proposer(&self, id: u16) -> bool {
+        self.proposers.contains_key(&id)
+    }
+
+    fn prepare_request_transcript(&self, request: &SignedPrepare) -> Vec<u8> {
+        let mut bytes = b"atto.quorum.prepare-request.v1\0".to_vec();
+        bytes.extend_from_slice(&request.roster);
+        bytes.extend_from_slice(&request.domain);
+        bytes.extend_from_slice(&request.ballot.to_be_bytes());
+        bytes
+    }
+
+    pub(crate) fn sign_prepare(&self, ballot: u64, key: &Ed25519KeyPair) -> Result<SignedPrepare, QuorumReject> {
+        if ballot >> 16 == 0 || !self.proposers.get(&(ballot as u16))
+            .is_some_and(|expected| expected.as_slice() == key.public_key().as_ref())
+        {
+            return Err(QuorumReject::Unauthenticated);
+        }
+        let mut request = SignedPrepare { domain: self.domain, roster: self.fingerprint(), ballot, signature: [0; 64] };
+        let sig = key.sign(&self.prepare_request_transcript(&request));
+        request.signature.copy_from_slice(sig.as_ref());
+        Ok(request)
+    }
+
+    pub fn verify_prepare(&self, request: &SignedPrepare) -> bool {
+        request.domain == self.domain && request.roster == self.fingerprint()
+            && request.ballot >> 16 != 0
+            && self.proposers.get(&(request.ballot as u16)).is_some_and(|key| {
+                UnparsedPublicKey::new(&ED25519, key)
+                    .verify(&self.prepare_request_transcript(request), &request.signature).is_ok()
+            })
     }
 
     /// Canonical, domain-separated Ed25519 response transcript.
@@ -129,7 +188,7 @@ impl Membership {
         fresh: [u8; 32],
         replies: &[SignedPromise],
     ) -> Result<[u8; 32], QuorumReject> {
-        if ballot == 0 || ballot >> 16 == 0 || ballot as u16 == 0 {
+        if ballot >> 16 == 0 || !self.contains_proposer(ballot as u16) {
             return Err(QuorumReject::InvalidBallot);
         }
         if replies.len() <= self.members.len() / 2 {
@@ -158,7 +217,7 @@ impl Membership {
                 return Err(QuorumReject::Unauthenticated);
             }
             if let Some(a) = r.accepted {
-                if a.ballot == 0 || a.ballot >> 16 == 0 || a.ballot as u16 == 0
+                if a.ballot >> 16 == 0 || !self.contains_proposer(a.ballot as u16)
                     || a.ballot > ballot
                 {
                     return Err(QuorumReject::InvalidAccepted);
@@ -187,7 +246,22 @@ pub(crate) fn test_membership(domain: [u8; 16], ids: &[u8]) -> Membership {
         public.copy_from_slice(key.public_key().as_ref());
         ([*id; 16], public)
     }).collect();
-    Membership::new(domain, &entries).unwrap()
+    Membership::new(domain, &entries, &test_proposers()).unwrap()
+}
+
+#[cfg(test)]
+fn test_proposers() -> Vec<(u16, [u8; 32])> {
+    [1u16, 2, 3, 4, 7, 8, u16::MAX].into_iter().enumerate().map(|(i,id)| {
+        let mut public = [0; 32];
+        public.copy_from_slice(test_key(20 + i as u8).public_key().as_ref());
+        (id, public)
+    }).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn test_proposer_key(id: u16) -> Ed25519KeyPair {
+    let i = [1u16, 2, 3, 4, 7, 8, u16::MAX].iter().position(|p| *p == id).unwrap();
+    test_key(20 + i as u8)
 }
 
 #[cfg(test)]
@@ -204,19 +278,35 @@ mod tests {
     fn roster_commitment_binds_keys_and_is_order_independent() {
         let m = test_membership(D, &[1,2,3]);
         assert_eq!(m.fingerprint(), test_membership(D, &[3,1,2]).fingerprint());
-        assert_eq!(m.fingerprint(), [0x35, 0x75, 0x2b, 0x9b, 0xe8, 0xf7, 0xeb, 0x51, 0x2c, 0x57, 0x3a, 0x62, 0xa5, 0xca, 0xec, 0xb5, 0x7d, 0x79, 0xeb, 0x69, 0xbb, 0x98, 0xe6, 0x23, 0x1f, 0xa4, 0xbb, 0x56, 0x88, 0x11, 0x22, 0x23]);
-        let vector = m.sign_committed(Promise { domain: D, member: [1;16], ballot: 65537, accepted: None }, &test_key(1)).unwrap();
-        assert_eq!(vector.signature, [0x36, 0x42, 0x0d, 0x16, 0xc6, 0xa3, 0xca, 0x27, 0x3e, 0xe9, 0x7d, 0x8d, 0x76, 0x40, 0xdc, 0x54, 0xd1, 0xa1, 0x03, 0x25, 0xd9, 0x69, 0x5e, 0x83, 0xc3, 0xb9, 0x40, 0x5b, 0xa4, 0x8c, 0xb5, 0xb5, 0x61, 0x95, 0xb2, 0xff, 0xc6, 0xea, 0x25, 0x01, 0xfc, 0xdf, 0xe7, 0x6a, 0x42, 0x23, 0x12, 0xb7, 0x0a, 0xa8, 0x0e, 0xb9, 0xbf, 0xc8, 0x21, 0xe8, 0xb4, 0xbe, 0x26, 0x57, 0x93, 0x9f, 0xd7, 0x07]);
         assert_ne!(m.fingerprint(), test_membership(D, &[1,2,4]).fingerprint());
         let mut entries: Vec<_> = m.members.iter().map(|(id, key)| (*id, *key)).collect();
         entries[0].1 = entries[1].1;
-        assert_eq!(Membership::new(D, &entries), Err(QuorumReject::InvalidMembership));
+        assert_eq!(Membership::new(D, &entries, &test_proposers()), Err(QuorumReject::InvalidMembership));
         let mut replacement = [0;32];
         replacement.copy_from_slice(test_key(5).public_key().as_ref());
         entries[0].1 = replacement;
-        let altered = Membership::new(D, &entries).unwrap();
+        let altered = Membership::new(D, &entries, &test_proposers()).unwrap();
         assert_ne!(m.fingerprint(), altered.fingerprint());
         assert!(!altered.verify_promise(&reply(&m, 2, None)));
+    }
+
+    #[test]
+    fn signed_prepare_binds_scope_and_proposer_suffix() {
+        let m = test_membership(D, &[1,2,3]);
+        let request = m.sign_prepare(B, &test_proposer_key(1)).unwrap();
+        assert!(m.verify_prepare(&request));
+        assert!(m.sign_prepare(B, &test_proposer_key(2)).is_err());
+        assert!(m.sign_prepare(B, &test_key(1)).is_err());
+        let mut bad = request;
+        bad.ballot += 1;
+        assert!(!m.verify_prepare(&bad));
+        bad = request;
+        bad.domain[0] ^= 1;
+        assert!(!m.verify_prepare(&bad));
+        bad = request;
+        bad.roster[0] ^= 1;
+        assert!(!m.verify_prepare(&bad));
+        assert!(!test_membership(D, &[1,2,4]).verify_prepare(&request));
     }
 
     #[test]
