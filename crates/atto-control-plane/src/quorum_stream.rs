@@ -92,6 +92,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_owned_receive_closes_peer() {
+        let m = test_membership([9;16], &[1,2,3]);
+        let (mut peer, reader) = duplex(16);
+        peer.write_all(&125u16.to_be_bytes()).await.unwrap();
+        let outer = timeout(Duration::from_millis(10), receive(reader, &m, LIMIT)).await;
+        assert!(outer.is_err());
+        let mut byte = [0u8;1];
+        assert_eq!(timeout(LIMIT, peer.read(&mut byte)).await.unwrap().unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn send_receive_and_write_backpressure() {
         let m = test_membership([9;16], &[1,2,3]);
         let frame = Frame::Prepare(m.sign_prepare(65537, &test_proposer_key(1)).unwrap());
