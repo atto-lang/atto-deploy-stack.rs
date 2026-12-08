@@ -45,6 +45,10 @@ jobs:
       - run: python3 formal/verify_desired_capacity.py
       - run: python3 formal/verify_reservation_intent.py
       - run: python3 formal/verify_runtime_dedup.py
+      - name: Compile and execute standalone Wasm admission reference
+        run: |
+          clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=admit -O2 formal/runtime_dedup_admission.c -o /tmp/runtime-dedup.wasm
+          node formal/verify_runtime_dedup_wasm.mjs /tmp/runtime-dedup.wasm
       - run: node formal/verify_runtime_receipt_replay.mjs
       - run: node formal/verify_actor_query_admission.mjs
       - run: node formal/verify_receipt_required_transitions.mjs
