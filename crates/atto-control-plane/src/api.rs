@@ -219,11 +219,18 @@ async fn record_runtime_acceptance(
     state: &AppState,
     operation_id: Uuid,
     accepted: &OperationAccepted,
-) -> Result<(), ApiError> {
+) -> Result<OperationAccepted, ApiError> {
     if accepted.api_version != API_VERSION
         || accepted.operation_id.is_nil()
         || accepted.accepted_at_unix_ms == 0
+        || accepted.accepted_at_unix_ms > i64::MAX as u64
     {
+        record_dispatch_unknown(
+            state,
+            operation_id,
+            "Runtime receipt was invalid; inspect the durable operation before any further dispatch",
+        )
+        .await?;
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "invalid_runtime_receipt",
@@ -235,13 +242,20 @@ async fn record_runtime_acceptance(
     let runtime_id = accepted.operation_id;
     let accepted_at = accepted.accepted_at_unix_ms;
     let message = "Runtime accepted the operation".to_owned();
-    tokio::task::spawn_blocking(move || {
+    let record = tokio::task::spawn_blocking(move || {
         ledger.accept_runtime_operation(operation_id, runtime_id, accepted_at, &message)
     })
     .await
     .map_err(ledger_failure)?
-    .map(|_| ())
-    .map_err(ledger_failure)
+    .map_err(ledger_failure)?;
+    accepted_from_record(&record)?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "runtime_receipt_not_accepted",
+            "operation is no longer in an accepted state",
+            false,
+        )
+    })
 }
 
 async fn record_dispatch_unknown(
@@ -526,6 +540,7 @@ async fn scale_group(
     validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
     validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
+    atto_control_protocol::validate_scale_generation(request.expected_generation).map_err(|e| bad_request(e.to_string()))?;
     validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
     validate_process_generation(request.expected_process_generation)
         .map_err(|e| bad_request(e.to_string()))?;
@@ -554,8 +569,8 @@ async fn scale_group(
     }
     match state.runtime.scale_group(&process, &group, &request).await {
         Ok(accepted) => {
-            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(accepted))
+            let receipt = record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+            Ok(Json(receipt))
         }
         Err(error) => {
             if let Some(status) = is_definitive_runtime_rejection(&error) {
@@ -630,8 +645,8 @@ async fn deploy(
     }
     match state.runtime.deploy(&process, &request).await {
         Ok(accepted) => {
-            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(accepted))
+            let receipt = record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+            Ok(Json(receipt))
         }
         Err(error) => {
             if let Some(status) = is_definitive_runtime_rejection(&error) {
@@ -702,8 +717,8 @@ async fn restart_actor(
         .await
     {
         Ok(accepted) => {
-            record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(accepted))
+            let receipt = record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+            Ok(Json(receipt))
         }
         Err(error) => {
             if let Some(status) = is_definitive_runtime_rejection(&error) {

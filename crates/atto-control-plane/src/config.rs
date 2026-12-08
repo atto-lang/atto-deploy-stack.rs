@@ -174,7 +174,10 @@ impl Config {
     }
 }
 
-fn validate_runtime_url(url: &Url) -> anyhow::Result<()> {
+pub(crate) fn validate_runtime_url(url: &Url) -> anyhow::Result<()> {
+    if url.host().is_none() {
+        bail!("runtime URL must contain a host");
+    }
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -182,12 +185,12 @@ fn validate_runtime_url(url: &Url) -> anyhow::Result<()> {
     {
         bail!("runtime URL must not contain credentials, query parameters, or fragments");
     }
-    let loopback = url.host_str().is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
     if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
         bail!("runtime endpoints must use HTTPS unless they are loopback HTTP endpoints");
     }
@@ -208,6 +211,12 @@ mod tests {
     fn permits_loopback_http_for_local_development() {
         let url = Url::parse("http://127.0.0.1:7444/").unwrap();
         assert!(validate_runtime_url(&url).is_ok());
+    }
+
+    #[test]
+    fn permits_ipv6_loopback_but_rejects_non_loopback_ipv6() {
+        assert!(validate_runtime_url(&Url::parse("http://[::1]:7444/").unwrap()).is_ok());
+        assert!(validate_runtime_url(&Url::parse("http://[2001:db8::1]/").unwrap()).is_err());
     }
 
     #[test]

@@ -214,13 +214,14 @@ impl OperationLedger {
             }
         }
         let next = revision.checked_add(1).context("desired revision exhausted")?;
-        tx.execute(
+        let changed = tx.execute(
             "INSERT INTO desired_scale_v1(process_id,group_name,revision,replicas)
              VALUES(?1,?2,?3,?4)
              ON CONFLICT(process_id,group_name) DO UPDATE SET
              revision=excluded.revision, replicas=excluded.replicas",
             params![process.to_string(), group, next, replicas],
         )?;
+        ensure!(changed == 1, "desired revision publication conflict");
         let row = load(&tx, process, group)?.context("desired row missing")?;
         super::insert_event(
             &tx, None, AUDIT_PRINCIPAL, "desired_scale.set",

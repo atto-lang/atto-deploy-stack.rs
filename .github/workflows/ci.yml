@@ -48,6 +48,12 @@ jobs:
           python3 -O formal/verify_desired_capacity_sqlite.py
           node formal/verify_desired_capacity.mjs
           node formal/verify_first_dispatch.mjs
+          node formal/verify_runtime_receipt_replay.mjs
+          node formal/verify_actor_query_admission.mjs
+          node formal/verify_atomic_ownership_batch.mjs
+          python3 formal/verify_desired_capacity.py
+          python3 formal/verify_scale_crash.py
+          python3 formal/verify_scale_sqlite.py
           python3 formal/verify_first_dispatch_sqlite.py
           python3 -O formal/verify_first_dispatch_sqlite.py
       - uses: dtolnay/rust-toolchain@stable
