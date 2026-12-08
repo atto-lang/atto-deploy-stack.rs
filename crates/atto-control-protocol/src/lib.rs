@@ -343,7 +343,6 @@ mod tests {
     }
 }
 
-
 /// Backend-neutral operational sampling helpers. Samples are scoped to a
 /// process boot and actor incarnation; callers must provide monotonic runtime
 /// ticks, not wall-clock time. These helpers do not collect runtime metrics.
@@ -381,8 +380,15 @@ pub mod observability {
             || old.actor.generation == 0
             || old.processed > old.received
             || new.processed > new.received
-            || [old.received, old.processed, old.cpu_ns, new.received, new.processed, new.cpu_ns]
-                .contains(&u64::MAX)
+            || [
+                old.received,
+                old.processed,
+                old.cpu_ns,
+                new.received,
+                new.processed,
+                new.cpu_ns,
+            ]
+            .contains(&u64::MAX)
         {
             return None;
         }
@@ -469,7 +475,10 @@ pub mod observability {
             }
             assert_eq!(mailbox_pressure(0, None), Pressure::Unknown);
             assert_eq!(mailbox_pressure(u64::MAX, Some(u64::MAX)), Pressure::Full);
-            assert_eq!(mailbox_pressure(u64::MAX - 1, Some(u64::MAX)), Pressure::High);
+            assert_eq!(
+                mailbox_pressure(u64::MAX - 1, Some(u64::MAX)),
+                Pressure::High
+            );
         }
 
         fn sample() -> CounterSample {
@@ -587,7 +596,7 @@ pub mod canonical_memory {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
     pub enum MemoryMetric {
-        Unsupported,
+        Unsupported {},
         Supported { value: MetricBytes },
     }
 
@@ -596,7 +605,7 @@ pub mod canonical_memory {
         /// errors, not unsupported or fabricated zero values.
         pub fn from_observation(value: Option<u64>) -> Result<Self, &'static str> {
             match value {
-                None => Ok(Self::Unsupported),
+                None => Ok(Self::Unsupported {}),
                 Some(value) => Ok(Self::Supported {
                     value: MetricBytes::try_from(value)?,
                 }),
