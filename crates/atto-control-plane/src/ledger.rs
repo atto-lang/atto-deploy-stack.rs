@@ -537,6 +537,21 @@ impl OperationLedger {
             OperationStatus::Converged => Progress::Converged,
             OperationStatus::Failed => Progress::Failed,
         };
+        // Exact authenticated replay of a previously committed observation is
+        // a read-only success. Foreign, zero, stale and contradictory reports
+        // still fail closed. Never append a second audit event for a replay.
+        if authenticated && expected == report.identity
+            && !expected.process_id.is_nil()
+            && !expected.process_generation.is_nil()
+            && !expected.runtime_operation_id.is_nil()
+            && !expected.idempotency_key.is_nil()
+            && last_sequence != 0 && report.sequence == last_sequence
+            && progress == report.progress
+            && matches!(progress, Progress::Running | Progress::Converged | Progress::Failed)
+        {
+            tx.commit()?;
+            return Ok(current);
+        }
         if !admit_observation(authenticated, expected, progress, last_sequence, report) {
             bail!("runtime observation rejected");
         }
@@ -1012,7 +1027,10 @@ mod tests {
         assert!(ledger.reconcile_observation(id, true, stale).is_err());
         let final_report = Observation { sequence: u64::MAX, ..stale };
         assert_eq!(ledger.reconcile_observation(id, true, final_report).unwrap().status, OperationStatus::Converged);
-        assert!(ledger.reconcile_observation(id, true, final_report).is_err());
+        assert_eq!(ledger.reconcile_observation(id, true, final_report).unwrap().status, OperationStatus::Converged);
+        assert!(ledger.reconcile_observation(id, false, final_report).is_err());
+        let contradiction = Observation { progress: Progress::Failed, ..final_report };
+        assert!(ledger.reconcile_observation(id, true, contradiction).is_err());
         assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 4);
     }
 

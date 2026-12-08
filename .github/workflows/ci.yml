@@ -28,6 +28,8 @@ jobs:
           node formal/verify_topology_graph.mjs
           node formal/verify_supervisor_reconciliation.mjs
           node formal/verify_observation_sequence.mjs
+          node formal/verify_operator_auth_admission.mjs
+          node formal/verify_runtime_registry_admission.mjs
           node formal/verify_topology_migration.mjs
           python3 formal/verify_reconciliation_sqlite.py
           python3 -O formal/verify_reconciliation_sqlite.py

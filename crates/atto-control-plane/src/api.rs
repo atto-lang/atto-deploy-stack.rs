@@ -762,6 +762,9 @@ async fn reconcile_operation(
     State(state): State<AppState>,
     Path(operation_id): Path<Uuid>,
 ) -> Result<Json<OperationRecord>, ApiError> {
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "reconciliation_busy", "reconciliation capacity exhausted", true)
+    })?;
     let ledger = state.ledger.clone();
     let current = tokio::task::spawn_blocking(move || ledger.get_operation(operation_id))
         .await.map_err(ledger_failure)?.map_err(ledger_failure)?
@@ -779,7 +782,12 @@ async fn reconcile_operation(
         ApiError::new(StatusCode::BAD_GATEWAY, "runtime_observation_unavailable", "runtime observation unavailable or invalid", true)
     })?;
     let ledger = state.ledger.clone();
-    let updated = tokio::task::spawn_blocking(move || ledger.reconcile_observation(operation_id, true, report))
+    let updated = tokio::task::spawn_blocking(move || {
+        // Keep the slot until the blocking transaction finishes, even if the
+        // HTTP caller disconnects while the commit is in progress.
+        let _permit = permit;
+        ledger.reconcile_observation(operation_id, true, report)
+    })
         .await.map_err(ledger_failure)?.map_err(ledger_failure)?;
     Ok(Json(updated))
 }

@@ -4,7 +4,7 @@ use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use atto_control_protocol::{
     ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessGeneration, ProcessId,
-    ProcessSnapshot, RestartActorRequest, RuntimeError, ScaleGroupRequest,
+    ProcessSnapshot, RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_resource_name,
 };
 use reqwest::Client;
 
@@ -59,6 +59,12 @@ impl RuntimeRegistry {
         let targets = Arc::get_mut(&mut self.targets)
             .ok_or_else(|| anyhow!("cannot mutate a shared runtime registry"))?
             .get_mut();
+        if target.process_id.0.is_nil() {
+            return Err(anyhow!("runtime process ID must not be nil"));
+        }
+        if targets.len() >= 128 {
+            return Err(anyhow!("runtime registry supports at most 128 processes"));
+        }
         if targets.contains_key(&target.process_id.0) {
             return Err(anyhow!(
                 "duplicate runtime process ID {}",
@@ -126,7 +132,9 @@ impl HttpRuntimeClient {
         target: &RuntimeTarget,
         expected: atto_control_protocol::reconciliation::ReceiptIdentity,
     ) -> anyhow::Result<atto_control_protocol::reconciliation::Observation> {
-        anyhow::ensure!(target.process_id.0 == expected.process_id, "runtime target mismatch");
+        anyhow::ensure!(target.process_id.0 == expected.process_id && !expected.process_id.is_nil()
+            && !expected.process_generation.is_nil() && !expected.runtime_operation_id.is_nil()
+            && !expected.idempotency_key.is_nil(), "invalid runtime receipt identity");
         let mut endpoint = Self::endpoint(target, &format!("operations/{}", expected.runtime_operation_id))?;
         endpoint.query_pairs_mut()
             .append_pair("process_generation", &expected.process_generation.to_string())
@@ -287,6 +295,7 @@ impl RuntimeOperations for HttpRuntimeClient {
         group: &str,
         request: &ScaleGroupRequest,
     ) -> anyhow::Result<OperationAccepted> {
+        validate_resource_name(group).context("invalid supervisor group name")?;
         self.post_json(target, &format!("groups/{group}/scale"), request)
             .await
     }
@@ -357,6 +366,45 @@ mod tests {
         assert!(append_bounded(&mut body, &[2], MAX_RUNTIME_RESPONSE_BYTES).is_err());
         assert_eq!(body.len(), MAX_RUNTIME_RESPONSE_BYTES);
         assert_eq!(body.last(), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn registry_rejects_nil_and_over_capacity_without_mutation() {
+        let mut registry = RuntimeRegistry::default();
+        let endpoint = Url::parse("http://127.0.0.1:7444/").unwrap();
+        let target = |id| RuntimeTarget::new(id, endpoint.clone(), "test-token".to_owned());
+        assert!(registry.insert(target(Uuid::nil())).is_err());
+        assert!(registry.list().await.is_empty());
+        for i in 1..=128 {
+            registry.insert(target(Uuid::from_u128(i))).unwrap();
+        }
+        assert!(registry.insert(target(Uuid::from_u128(129))).is_err());
+        assert_eq!(registry.list().await.len(), 128);
+        assert!(registry.get(Uuid::from_u128(129)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_scale_client_rejects_ambiguous_group_paths_before_io() {
+        let client = HttpRuntimeClient::new(Duration::from_secs(1)).unwrap();
+        let target = RuntimeTarget::new(
+            Uuid::new_v4(),
+            Url::parse("http://127.0.0.1:1/").unwrap(),
+            "test-token".to_owned(),
+        );
+        let request = ScaleGroupRequest {
+            api_version: atto_control_protocol::API_VERSION,
+            desired_replicas: 2,
+            expected_generation: 1,
+            expected_process_generation: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4(),
+        };
+        for group in ["", ".", "..", "../actors", "a/b", "a?b", "a#b", "%2e%2e"] {
+            let error = client
+                .scale_group(&target, group, &request)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "invalid supervisor group name");
+        }
     }
 
     #[test]
