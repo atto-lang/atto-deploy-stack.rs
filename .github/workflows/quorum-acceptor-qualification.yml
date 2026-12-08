@@ -27,6 +27,12 @@ jobs:
       - run: python3 formal/durable_quorum_v9_reference.py
       - run: python3 formal/verify_scoped_acceptor_v21.py
       - run: node formal/verify_scoped_acceptor_v21.mjs
+      - run: node formal/verify_signed_scope_v22.mjs
+      - name: Synthetic Ed25519 cross-language reference
+        run: |
+          python3 -m venv "$RUNNER_TEMP/quorum-v22-venv"
+          "$RUNNER_TEMP/quorum-v22-venv/bin/python" -m pip install cryptography==46.0.4
+          "$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_signed_promises_v22.py
       - run: node formal/verify_async_quorum.mjs
       - run: node formal/verify_async_quorum_durable.mjs
       - run: python3 formal/durable_ballot_v10_reference.py
