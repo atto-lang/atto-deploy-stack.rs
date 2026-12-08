@@ -23,6 +23,7 @@ url = "2"
 uuid.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
+ring = "0.17"
 libc = "0.2"
 
 [dev-dependencies]
