@@ -3,6 +3,7 @@
 pub mod api;
 pub mod auth;
 pub mod config;
+pub mod durable_acceptor;
 pub mod ledger;
 pub mod quorum_acceptor;
 pub mod runtime;
