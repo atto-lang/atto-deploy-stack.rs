@@ -528,3 +528,138 @@ pub mod observability {
         }
     }
 }
+
+
+/// Scalar wire building blocks for the canonical actor-memory contract.
+/// This is deliberately separate from the existing v2 numeric snapshot.
+/// A backend must substantiate a metric before marking it Supported.
+pub mod canonical_memory {
+    use serde::{Deserialize, Serialize};
+
+    /// A nonnegative signed-i64 byte count. Serialized as a canonical decimal
+    /// string so clients cannot round values above JavaScript's safe integer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(try_from = "String", into = "String")]
+    pub struct MetricBytes(u64);
+
+    impl MetricBytes {
+        pub const MAX: u64 = i64::MAX as u64;
+
+        pub fn get(self) -> u64 {
+            self.0
+        }
+    }
+
+    impl TryFrom<u64> for MetricBytes {
+        type Error = &'static str;
+
+        fn try_from(value: u64) -> Result<Self, Self::Error> {
+            if value > Self::MAX {
+                return Err("metric exceeds signed i64");
+            }
+            Ok(Self(value))
+        }
+    }
+
+    impl TryFrom<String> for MetricBytes {
+        type Error = &'static str;
+
+        fn try_from(value: String) -> Result<Self, Self::Error> {
+            let bytes = value.as_bytes();
+            if bytes.is_empty()
+                || bytes.len() > 19
+                || (bytes.len() > 1 && bytes[0] == b'0')
+                || !bytes.iter().all(u8::is_ascii_digit)
+            {
+                return Err("metric must be a bounded canonical decimal string");
+            }
+            let parsed = value.parse::<u64>().map_err(|_| "invalid metric")?;
+            Self::try_from(parsed)
+        }
+    }
+
+    impl From<MetricBytes> for String {
+        fn from(value: MetricBytes) -> Self {
+            value.0.to_string()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum MemoryMetric {
+        Unsupported,
+        Supported { value: MetricBytes },
+    }
+
+    impl MemoryMetric {
+        /// None is genuinely unsupported. Out-of-range observations are
+        /// errors, not unsupported or fabricated zero values.
+        pub fn from_observation(value: Option<u64>) -> Result<Self, &'static str> {
+            match value {
+                None => Ok(Self::Unsupported),
+                Some(value) => Ok(Self::Supported {
+                    value: MetricBytes::try_from(value)?,
+                }),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn canonical_values_round_trip_without_precision_loss() {
+            for value in [
+                0,
+                1,
+                (1 << 53) - 1,
+                1 << 53,
+                (1 << 53) + 1,
+                MetricBytes::MAX,
+            ] {
+                let metric = MemoryMetric::from_observation(Some(value)).unwrap();
+                let wire = serde_json::to_string(&metric).unwrap();
+                let expected = format!(r#"{{"state":"supported","value":"{value}"}}"#);
+                assert_eq!(wire, expected);
+                assert_eq!(serde_json::from_str::<MemoryMetric>(&wire).unwrap(), metric);
+            }
+        }
+
+        #[test]
+        fn unsupported_is_not_zero_or_overflow() {
+            let missing = MemoryMetric::from_observation(None).unwrap();
+            assert_eq!(
+                serde_json::to_string(&missing).unwrap(),
+                r#"{"state":"unsupported"}"#
+            );
+            assert_ne!(missing, MemoryMetric::from_observation(Some(0)).unwrap());
+            assert!(MemoryMetric::from_observation(Some(MetricBytes::MAX + 1)).is_err());
+            assert!(MemoryMetric::from_observation(Some(u64::MAX)).is_err());
+        }
+
+        #[test]
+        fn malformed_wire_metrics_fail_closed() {
+            for wire in [
+                r#"{"state":"supported","value":0}"#,
+                r#"{"state":"supported","value":"00"}"#,
+                r#"{"state":"supported","value":"-1"}"#,
+                r#"{"state":"supported","value":"+1"}"#,
+                r#"{"state":"supported","value":"1e3"}"#,
+                r#"{"state":"supported","value":" 1"}"#,
+                r#"{"state":"supported","value":"9223372036854775808"}"#,
+                r#"{"state":"supported","value":"18446744073709551615"}"#,
+                r#"{"state":"supported"}"#,
+                r#"{"state":"unsupported","value":"0"}"#,
+                r#"{"state":"unsupported","extra":true}"#,
+                r#"{"state":"supported","value":"0","extra":true}"#,
+                r#"{"state":"unknown"}"#,
+                r#"{"state":"supported","value":"1","value":"2"}"#,
+            ] {
+                assert!(serde_json::from_str::<MemoryMetric>(wire).is_err(), "{wire}");
+            }
+            let oversized = format!(r#"{{"state":"supported","value":"{}"}}"#, "9".repeat(100_000));
+            assert!(serde_json::from_str::<MemoryMetric>(&oversized).is_err());
+        }
+    }
+}
