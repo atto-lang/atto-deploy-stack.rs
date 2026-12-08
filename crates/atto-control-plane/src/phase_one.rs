@@ -3,6 +3,7 @@
 //! a cryptographic implementation or a dynamic membership protocol.
 use crate::quorum_acceptor::Accepted;
 use std::collections::{BTreeMap, BTreeSet};
+use sha2::{Digest, Sha256};
 
 pub const MAX_MEMBERS: usize = 255;
 pub type Member = [u8; 16];
@@ -53,6 +54,38 @@ impl Membership {
 
     pub fn domain(&self) -> [u8; 16] {
         self.domain
+    }
+
+    /// Canonical roster commitment, independent of enrollment order.
+    /// Provisioning must distribute the same domain and roster to every node.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"atto.quorum.membership.v1\0");
+        hash.update(self.domain);
+        hash.update((self.members.len() as u16).to_be_bytes());
+        for member in &self.members {
+            hash.update(member);
+        }
+        hash.finalize().into()
+    }
+
+    /// Canonical transcript for an external signature or MAC verifier.
+    /// No signing key or cryptographic authentication is implemented here.
+    pub fn promise_transcript(&self, reply: &Promise) -> Vec<u8> {
+        let mut bytes = b"atto.quorum.prepare.v1\0".to_vec();
+        bytes.extend_from_slice(&self.fingerprint());
+        bytes.extend_from_slice(&reply.domain);
+        bytes.extend_from_slice(&reply.member);
+        bytes.extend_from_slice(&reply.ballot.to_be_bytes());
+        match reply.accepted {
+            None => bytes.push(0),
+            Some(a) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&a.ballot.to_be_bytes());
+                bytes.extend_from_slice(&a.value);
+            }
+        }
+        bytes
     }
 
     /// The verifier MUST authenticate all promise fields and the peer identity
@@ -122,6 +155,21 @@ mod tests {
 
     fn reply(member: u8, accepted: Option<Accepted>) -> Promise {
         Promise { domain: D, member: [member; 16], ballot: B, accepted }
+    }
+
+    #[test]
+    fn roster_fingerprint_and_transcript_bind_scope() {
+        let a = membership();
+        let b = Membership::new(D, &[[3;16], [1;16], [2;16]]).unwrap();
+        let c = Membership::new(D, &[[1;16], [2;16], [4;16]]).unwrap();
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_ne!(a.fingerprint(), c.fingerprint());
+        assert_ne!(a.fingerprint(), Membership::new([8;16], &[[1;16], [2;16], [3;16]]).unwrap().fingerprint());
+        let r = reply(1, None);
+        assert_eq!(a.promise_transcript(&r), b.promise_transcript(&r));
+        assert_ne!(a.promise_transcript(&r), c.promise_transcript(&r));
+        assert_ne!(a.promise_transcript(&r), a.promise_transcript(&reply(2, None)));
+        assert_ne!(a.promise_transcript(&r), a.promise_transcript(&reply(1, Some(Accepted { ballot: 65537, value: [0;32] }))));
     }
 
     #[test]
