@@ -141,11 +141,7 @@ impl HttpRuntimeClient {
 /// Upper bound on bytes accumulated from a runtime response, including errors.
 const MAX_RUNTIME_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-fn append_bounded(
-    body: &mut Vec<u8>,
-    chunk: &[u8],
-    limit: usize,
-) -> anyhow::Result<()> {
+fn append_bounded(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> anyhow::Result<()> {
     let remaining = limit
         .checked_sub(body.len())
         .ok_or_else(|| anyhow!("runtime response exceeds byte limit"))?;
@@ -176,11 +172,12 @@ async fn decode_response<T: serde::de::DeserializeOwned>(
     let status = response.status();
     let body = read_bounded_response(response).await?;
     if !status.is_success() {
-        let error = serde_json::from_slice::<RuntimeError>(&body).unwrap_or_else(|_| RuntimeError {
-            code: "invalid_runtime_error".to_owned(),
-            message: format!("runtime returned HTTP {status} without a valid error body"),
-            retryable: status.is_server_error(),
-        });
+        let error =
+            serde_json::from_slice::<RuntimeError>(&body).unwrap_or_else(|_| RuntimeError {
+                code: "invalid_runtime_error".to_owned(),
+                message: format!("runtime returned HTTP {status} without a valid error body"),
+                retryable: status.is_server_error(),
+            });
         return Err(anyhow::Error::new(RuntimeHttpError {
             status: status.as_u16(),
             code: error.code,
@@ -414,5 +411,4 @@ mod tests {
             }
         }
     }
-
 }
