@@ -11,6 +11,7 @@ on:
       - 'crates/atto-control-plane/src/quorum_rate.rs'
       - 'formal/*rate*v28*'
       - 'formal/*rate*v29*'
+      - 'formal/verify_rate_deadline_v30.py'
       - 'formal/*admission*v27*'
       - 'formal/*stream*v26*'
       - 'Cargo.toml'
@@ -37,6 +38,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           git rev-parse HEAD 'HEAD^{tree}'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Native control-plane library compile and tests (first material gate)
+        run: cargo test -p atto-control-plane --lib -- --nocapture
       - run: python3 formal/durable_quorum_v9_reference.py
       - run: python3 formal/verify_scoped_acceptor_v21.py
       - run: node formal/verify_scoped_acceptor_v21.mjs
@@ -67,10 +70,3 @@ jobs:
       - run: python3 formal/durable_ballot_v10_reference.py
       - run: node formal/immutable_proposal_v11.mjs
       - run: python3 formal/immutable_proposal_v11_reference.py
-      - run: cargo test -p atto-control-plane --lib acceptor -- --nocapture
-      - run: cargo test -p atto-control-plane --lib ballot_allocator -- --nocapture
-      - run: cargo test -p atto-control-plane --lib phase_one -- --nocapture
-      - run: cargo test -p atto-control-plane --lib quorum_wire -- --nocapture
-      - run: cargo test -p atto-control-plane --lib quorum_stream -- --nocapture
-      - run: cargo test -p atto-control-plane --lib quorum_admission -- --nocapture
-      - run: cargo test -p atto-control-plane --lib quorum_rate -- --nocapture
