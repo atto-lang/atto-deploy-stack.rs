@@ -17,7 +17,7 @@ def tx(path):
     finally:db.close()
 def init(root):
     a=root/'authority.db'; ps=[root/f'p{i}.db' for i in range(2)]
-    for path,sql in [(a,"CREATE TABLE authority(active INTEGER,pending INTEGER);INSERT INTO authority VALUES(1,0);CREATE TABLE ack(provider INTEGER PRIMARY KEY,term INTEGER);"),*[(p,"CREATE TABLE fence(term INTEGER);INSERT INTO fence VALUES(1);") for p in ps]]:
+    for path,sql in [(a,"CREATE TABLE authority(active INTEGER,pending INTEGER);INSERT INTO authority VALUES(1,0);CREATE TABLE ack(provider INTEGER PRIMARY KEY,term INTEGER);"),*[(p,f"CREATE TABLE fence(provider INTEGER NOT NULL CHECK(provider IN (0,1)),term INTEGER NOT NULL);INSERT INTO fence VALUES({i},1);") for i,p in enumerate(ps)]]:
         db=sqlite3.connect(path);db.execute('PRAGMA journal_mode=WAL');db.executescript(sql);db.close()
     return a,ps
 def prepare(a,expected):
@@ -28,12 +28,14 @@ def prepare(a,expected):
             pending=active+1;db.execute('UPDATE authority SET pending=?',(pending,));db.execute('DELETE FROM ack')
         return pending,sign('authority','prepare',pending)
 def install(p,i,t,token):
-    if not 1<=t<=MAX or not hmac.compare_digest(token,sign('authority','prepare',t)):return None
+    if i not in (0,1) or not 1<=t<=MAX or not hmac.compare_digest(token,sign('authority','prepare',t)):return None
     with tx(p) as db:
-        old,=db.execute('SELECT term FROM fence').fetchone()
-        if t not in (old,old+1):return None
-        db.execute('UPDATE fence SET term=?',(t,))
-    return sign(f'p{i}','ack',t,i)
+        rows=db.execute('SELECT provider,term FROM fence').fetchall()
+        if len(rows)!=1:return None
+        provider,old=rows[0]
+        if provider!=i or t not in (old,old+1):return None
+        db.execute('UPDATE fence SET term=? WHERE provider=?',(t,provider))
+    return sign(f'p{provider}','ack',t,provider)
 def ack(a,i,t,token,barrier=None):
     if i not in (0,1) or not hmac.compare_digest(token,sign(f'p{i}','ack',t,i)):return False
     if barrier:barrier.wait(timeout=10)
@@ -52,9 +54,9 @@ def certificate(a):
     return active,sign('authority','active',active)
 def admit(p,t,token):
     if not hmac.compare_digest(token,sign('authority','active',t)):return False
-    with tx(p) as db:return db.execute('SELECT term FROM fence').fetchone()==(t,)
+    with tx(p) as db:return db.execute('SELECT term FROM fence').fetchall()==[(t,)]
 def main():
-    counts=dict(partial=0,cross_identity=0,concurrent_ack=0,stale=0,second_takeover=0,lost_ack=0)
+    counts=dict(partial=0,cross_identity=0,concurrent_ack=0,stale=0,second_takeover=0,lost_ack=0,wrong_store=0,wrong_store_restart=0)
     with tempfile.TemporaryDirectory() as d,ThreadPoolExecutor(max_workers=2) as pool:
         for k in range(32):
             root=Path(d)/str(k);root.mkdir();a,p=init(root)
@@ -63,6 +65,9 @@ def main():
             assert not admit(p[0],t,token) and not activate(a,t)
             assert ack(a,0,t,r) and ack(a,0,t,r) and not activate(a,t);counts['partial']+=1
             assert not ack(a,1,t,r) and not ack(a,1,t,b'forged');counts['cross_identity']+=1
+            assert install(p[0],1,t,token) is None and install(p[1],0,t,token) is None
+            assert install(p[1],2,t,token) is None and not activate(a,t) and admit(p[1],*old)
+            counts['wrong_store']+=1
             r1=install(p[1],1,t,token);b=Barrier(2)
             fs=[pool.submit(ack,a,i,t,v,b) for i,v in enumerate((r,r1))]
             assert all(f.result(timeout=20) for f in fs);assert activate(a,t);counts['concurrent_ack']+=1
@@ -75,6 +80,7 @@ def main():
             r=subprocess.run([sys.executable,__file__,'crash',str(p[0]),str(t),token.hex()],timeout=10)
             assert r.returncode==77 and not activate(a,t)
             assert not admit(p[0],*certificate(a))
+            assert install(p[0],1,t,token) is None and not activate(a,t) and admit(p[1],*certificate(a));counts['wrong_store_restart']+=1
             for i,x in enumerate(p):assert ack(a,i,t,install(x,i,t,token))
             assert activate(a,t) and all(admit(x,*certificate(a)) for x in p)
             for x in [a,*p]:
