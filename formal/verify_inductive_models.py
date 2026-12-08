@@ -13,6 +13,7 @@ MODELS = {
     'MultiSlotCapacity.smt2': ['unsat'] * 8 + ['sat'] * 4,
     'MultiProvider.smt2': ['unsat'] * 9 + ['sat'] * 4,
     'MembershipFence.smt2': ['unsat'] * 8 + ['sat'] * 3,
+    'QuorumWidth.smt2': ['unsat'] * 7 + ['sat'] * 2,
 }
 
 

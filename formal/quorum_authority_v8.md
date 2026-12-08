@@ -1,0 +1,3 @@
+## Quorum v8 verification boundary
+
+Run `node formal/quorum_authority_v8.mjs` for the bounded abstract agreement model. The Rust acceptor module returns candidate state transitions, not committed acknowledgments. The caller MUST serialize requests, authenticate globally unique ballots, commit promise and accepted value atomically to non-rollback storage, then acknowledge. Snapshot validation detects malformed fields, not restoration of a valid old snapshot. No proposer, replicated log, membership changes, linearizable reads, effect fencing, or production consensus integration is implemented. Ten portable vectors in `quorum_acceptor_v8_vectors.json` are candidate inputs for all nine backends. Rust and backend executions are pending.

@@ -1,0 +1,11 @@
+# Scoped durable acceptor v21
+
+Extends proposer membership pinning to the durable acceptor: provisioning requires an enrolled member, persists its identity/domain/roster commitment, and checks these on recovery and every transaction. Prepare and accept require matching request scope and canonical nonzero-round/nonzero-suffix wire ballots. Recovery rejects malformed stored ballots. Prepare returns the committed member/ballot/accepted snapshot only after commit. The caller must authenticate requests and sign the canonical prepare transcript using an independently provisioned key; no cryptographic authentication, key enrollment, phase-two certificate verification or network integration is claimed. Single-slot fixed roster, trusted filesystem, no valid-snapshot rollback defense. The previous draft schema is incompatible and fails closed; do not reset deployed databases.
+
+Executed:
+- Independent SQLite reference on exact schema blob a0f8e62cc3f068fcf1b2c535a0b81001a3dda6e8 and exact script blob 8428fae08f8e41c448ba5af8e0e025b553d048ba: 256 cases (4 admitted, 252 rejected), rejected states unchanged, two reopen checks.
+- Prior scalar durability regression adapted to scope columns, exact script blob fb66a7d587f2394c53ba36f67558bbcdcb693756: 49 starting states, 1,029 differential transitions, 64 concurrent races, three subprocess crashes; all passed under SQLite 3.46.1. This retains the unrestricted scalar ballot corpus, not the canonical wire ballot contract.
+- Bounded JS scope model: 142 states, 751 transitions, zero violations. Four mutants detected: ignore stored scope (245 violations), ignore request scope (105), premature reply (35), omit accepted history (30). Models atomic serialized transactions, stored-scope drift only while idle; not cryptographic or full consensus proof.
+- Two additional native Rust regression tests authored, not run. Rust toolchain unavailable locally. No actual Atto guest execution or compiler repo change.
+
+CI: prior source-free successful carrier ores-dummy-org-rust-gpu-1/atto-ci run 48085478709 remains capacity evidence only; missing full runner metadata, and no verified independent authorization for exact source/destination pair. Central default-deny approval queue atto-platform-conformance#548. No private export, no production merge.

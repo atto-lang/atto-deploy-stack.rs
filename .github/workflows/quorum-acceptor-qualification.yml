@@ -1,0 +1,79 @@
+name: Isolated durable acceptor qualification
+on:
+  pull_request:
+    paths:
+      - 'crates/atto-control-plane/src/*acceptor.rs'
+      - 'crates/atto-control-plane/src/ballot_allocator.rs'
+      - 'crates/atto-control-plane/src/phase_one.rs'
+      - 'crates/atto-control-plane/src/quorum_wire.rs'
+      - 'crates/atto-control-plane/src/quorum_stream.rs'
+      - 'crates/atto-control-plane/src/quorum_admission.rs'
+      - 'crates/atto-control-plane/src/quorum_rate.rs'
+      - 'formal/*rate*v28*'
+      - 'formal/*rate*v29*'
+      - 'formal/verify_rate_deadline_v30.py'
+      - 'formal/*admission*v27*'
+      - 'formal/*stream*v26*'
+      - 'Cargo.toml'
+      - 'formal/*wire*v25*'
+      - 'formal/verify_phase_two_v24.py'
+      - 'formal/verify_decision_v24.mjs'
+      - 'crates/atto-control-plane/src/quorum_schema.sql'
+      - 'formal/durable_quorum_v9_reference.py'
+      - '.github/workflows/quorum-acceptor-qualification.yml'
+permissions:
+  contents: read
+jobs:
+  acceptor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exact candidate checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git rev-parse HEAD 'HEAD^{tree}'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Record resolved native toolchain and dependency lock
+        run: |
+          set -euo pipefail
+          rustc --version --verbose
+          cargo --version
+          cargo generate-lockfile
+          sha256sum Cargo.lock
+      - name: Native control-plane library compile and tests (first material gate)
+        run: cargo test --locked -p atto-control-plane --lib -- --nocapture
+      - run: python3 formal/durable_quorum_v9_reference.py
+      - run: python3 formal/verify_scoped_acceptor_v21.py
+      - run: node formal/verify_scoped_acceptor_v21.mjs
+      - run: node formal/verify_signed_scope_v22.mjs
+      - name: Synthetic Ed25519 cross-language reference
+        run: |
+          python3 -m venv "$RUNNER_TEMP/quorum-v22-venv"
+          "$RUNNER_TEMP/quorum-v22-venv/bin/python" -m pip install cryptography==46.0.4
+          "$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_signed_promises_v22.py
+          "$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_prepare_requests_v23.py
+      - run: node formal/verify_prepare_admission_v23.mjs
+      - run: node formal/verify_decision_v24.mjs
+      - run: node formal/verify_quorum_wire_v25.mjs
+      - run: node formal/verify_stream_admission_v26.mjs
+      - run: node formal/verify_connection_admission_v27.mjs
+      - run: node formal/verify_quorum_rate_v28.mjs
+      - run: node formal/verify_quorum_rate_arithmetic_v28.mjs
+      - run: node formal/verify_rate_expiry_v29.mjs
+      - run: python3 formal/verify_connection_admission_v27.py
+      - run: '"$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_quorum_stream_v26.py'
+      - name: Compile and execute standalone wire Wasm reference
+        run: |
+          clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export=input -Wl,--export=decode -Wl,--export-memory -o "$RUNNER_TEMP/quorum-wire-v25.wasm" formal/quorum_wire_v25.c
+          node formal/verify_quorum_wire_wasm_v25.mjs "$RUNNER_TEMP/quorum-wire-v25.wasm"
+      - run: '"$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_phase_two_v24.py'
+      - run: node formal/verify_async_quorum.mjs
+      - run: node formal/verify_async_quorum_durable.mjs
+      - run: python3 formal/durable_ballot_v10_reference.py
+      - run: node formal/immutable_proposal_v11.mjs
+      - run: python3 formal/immutable_proposal_v11_reference.py

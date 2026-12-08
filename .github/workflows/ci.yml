@@ -33,6 +33,15 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Record resolved native toolchain and dependency lock
+        run: |
+          set -euo pipefail
+          rustc --version --verbose
+          cargo --version
+          cargo generate-lockfile
+          sha256sum Cargo.lock
+      - name: Native workspace compile and tests (first material gate)
+        run: cargo test --locked --workspace --all-targets
       - run: node formal/verify_operator_auth_admission.mjs
       - run: node formal/verify_runtime_registry_admission.mjs
       - run: node formal/verify_runtime_rejection_policy.mjs
@@ -47,6 +56,46 @@ jobs:
       - run: python3 formal/verify_runtime_dedup.py
       - run: python3 formal/verify_slot_reconcile.py
       - run: node formal/verify_multislot_capacity.mjs
+      - run: node formal/ownership_epoch_v7.mjs
+      - run: node formal/quorum_authority_v8.mjs
+      - run: node formal/verify_async_quorum.mjs
+      - name: Compile and compare full-width acceptor Wasm reference
+        run: |
+          clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=decision -Wl,--export=next_p -Wl,--export=next_a -Wl,--export=next_v -O2 formal/quorum_width.c -o /tmp/quorum-width.wasm
+          node formal/verify_quorum_width.mjs /tmp/quorum-width.wasm
+      - run: node formal/durable_quorum_v9.mjs
+      - run: python3 formal/durable_quorum_v9_reference.py
+      - run: python3 formal/verify_scoped_acceptor_v21.py
+      - run: node formal/verify_scoped_acceptor_v21.mjs
+      - run: node formal/verify_signed_scope_v22.mjs
+      - name: Synthetic Ed25519 cross-language reference
+        run: |
+          python3 -m venv "$RUNNER_TEMP/quorum-v22-venv"
+          "$RUNNER_TEMP/quorum-v22-venv/bin/python" -m pip install cryptography==46.0.4
+          "$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_signed_promises_v22.py
+          "$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_prepare_requests_v23.py
+      - run: node formal/verify_prepare_admission_v23.mjs
+      - run: node formal/verify_decision_v24.mjs
+      - run: node formal/verify_quorum_wire_v25.mjs
+      - run: node formal/verify_stream_admission_v26.mjs
+      - run: node formal/verify_connection_admission_v27.mjs
+      - run: node formal/verify_quorum_rate_v28.mjs
+      - run: node formal/verify_quorum_rate_arithmetic_v28.mjs
+      - run: node formal/verify_rate_expiry_v29.mjs
+      - run: python3 formal/verify_connection_admission_v27.py
+      - run: '"$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_quorum_stream_v26.py'
+      - name: Compile and execute standalone wire Wasm reference
+        run: |
+          clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export=input -Wl,--export=decode -Wl,--export-memory -o "$RUNNER_TEMP/quorum-wire-v25.wasm" formal/quorum_wire_v25.c
+          node formal/verify_quorum_wire_wasm_v25.mjs "$RUNNER_TEMP/quorum-wire-v25.wasm"
+      - run: '"$RUNNER_TEMP/quorum-v22-venv/bin/python" formal/verify_phase_two_v24.py'
+      - run: node formal/verify_async_quorum_durable.mjs
+      - run: python3 formal/durable_ballot_v10_reference.py
+      - run: node formal/immutable_proposal_v11.mjs
+      - run: node formal/verify_bound_quorum_composition.mjs
+      - run: node formal/verify_phase_one_v19.mjs
+      - run: node formal/verify_membership_commitment_v20.mjs
+      - run: python3 formal/immutable_proposal_v11_reference.py
       - run: python3 formal/verify_capacity_sqlite.py
       - run: node formal/verify_multiprovider_fence.mjs
       - run: python3 formal/verify_multiprovider_sqlite.py
@@ -70,6 +119,9 @@ jobs:
           sudo apt-get install -y libz3-4
       - name: Execute inductive proof and negative-control queries
         run: python3 formal/verify_inductive_models.py
+      - name: Prove refill-expiry arithmetic and detect rounding defects
+        run: python3 formal/verify_rate_deadline_v30.py
+      - name: Prove full-width ballot allocation and exhaustion
+        run: python3 formal/verify_ballot_width_v31.py
       - run: cargo fmt --all -- --check
-      - run: cargo test --workspace --all-targets
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
