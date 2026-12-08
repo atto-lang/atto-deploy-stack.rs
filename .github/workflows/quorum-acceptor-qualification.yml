@@ -24,4 +24,5 @@ jobs:
           git rev-parse HEAD 'HEAD^{tree}'
       - uses: dtolnay/rust-toolchain@stable
       - run: python3 formal/durable_quorum_v9_reference.py
+      - run: node formal/verify_async_quorum.mjs
       - run: cargo test -p atto-control-plane --lib acceptor -- --nocapture
