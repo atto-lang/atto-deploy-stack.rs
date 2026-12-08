@@ -342,3 +342,6 @@ mod tests {
         assert!(validate_process_generation(Uuid::new_v4()).is_ok());
     }
 }
+
+// Proposed, opt-in upgrade protocol; no live control route yet.
+pub mod upgrade;
