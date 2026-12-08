@@ -545,29 +545,37 @@ async fn scale_group(
     validate_process_generation(request.expected_process_generation)
         .map_err(|e| bad_request(e.to_string()))?;
     let process = target(&state, process_id).await?;
-    let (operation, duplicate) = record_intent(
-        &state,
-        OperationIntent {
-            idempotency_key: request.idempotency_key,
-            kind: "scale_group".into(),
-            target: format!(
-                "process:{process_id}/process-generation:{}/group:{group}",
-                request.expected_process_generation
-            ),
-            principal: "shared-token:local-operator".into(),
-            request_fingerprint: command_fingerprint(&request)?,
-            safe_summary: format!(
-                "Set group {group} desired replicas to {}",
-                request.desired_replicas
-            ),
-            correlation_id: None,
-        },
-    )
-    .await?;
-    if duplicate {
-        return replay_mutation(&operation).map(Json);
-    }
-    send_scale_intent(&state, &process, &group, &request, operation).await
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "mutation_busy", "mutation capacity exhausted", true)
+    })?;
+    // The worker owns capacity before intent admission and until the single
+    // attempt and its ledger result finish, regardless of HTTP cancellation.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let (operation, duplicate) = record_intent(
+            &state,
+            OperationIntent {
+                idempotency_key: request.idempotency_key,
+                kind: "scale_group".into(),
+                target: format!(
+                    "process:{process_id}/process-generation:{}/group:{group}",
+                    request.expected_process_generation
+                ),
+                principal: "shared-token:local-operator".into(),
+                request_fingerprint: command_fingerprint(&request)?,
+                safe_summary: format!(
+                    "Set group {group} desired replicas to {}",
+                    request.desired_replicas
+                ),
+                correlation_id: None,
+            },
+        )
+        .await?;
+        if duplicate {
+            return replay_mutation(&operation).map(Json);
+        }
+        send_scale_intent(&state, &process, &group, &request, operation).await
+    }).await.map_err(ledger_failure)?
 }
 
 async fn send_scale_intent(
@@ -628,53 +636,61 @@ async fn deploy(
         ));
     }
     let process = target(&state, process_id).await?;
-    let (operation, duplicate) = record_intent(
-        &state,
-        OperationIntent {
-            idempotency_key: request.idempotency_key,
-            kind: "deploy".into(),
-            target: format!(
-                "process:{process_id}/process-generation:{}/application:{}/group:{}",
-                request.expected_process_generation, request.application, request.group
-            ),
-            principal: "shared-token:local-operator".into(),
-            request_fingerprint: command_fingerprint(&request)?,
-            safe_summary: format!(
-                "Deploy {} version {} with {} replicas",
-                request.application, request.version, request.replicas
-            ),
-            correlation_id: None,
-        },
-    )
-    .await?;
-    if duplicate {
-        return replay_mutation(&operation).map(Json);
-    }
-    match state.runtime.deploy(&process, &request).await {
-        Ok(accepted) => {
-            let receipt = record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(receipt))
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "mutation_busy", "mutation capacity exhausted", true)
+    })?;
+    // The worker owns capacity before intent admission and until the single
+    // attempt and its ledger result finish, regardless of HTTP cancellation.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let (operation, duplicate) = record_intent(
+            &state,
+            OperationIntent {
+                idempotency_key: request.idempotency_key,
+                kind: "deploy".into(),
+                target: format!(
+                    "process:{process_id}/process-generation:{}/application:{}/group:{}",
+                    request.expected_process_generation, request.application, request.group
+                ),
+                principal: "shared-token:local-operator".into(),
+                request_fingerprint: command_fingerprint(&request)?,
+                safe_summary: format!(
+                    "Deploy {} version {} with {} replicas",
+                    request.application, request.version, request.replicas
+                ),
+                correlation_id: None,
+            },
+        )
+        .await?;
+        if duplicate {
+            return replay_mutation(&operation).map(Json);
         }
-        Err(error) => {
-            if let Some(status) = is_definitive_runtime_rejection(&error) {
-                record_runtime_rejection(
-                    &state,
-                    operation.operation_id,
-                    status,
-                    "Runtime definitively rejected the deployment request",
-                )
-                .await?;
-            } else {
-                record_dispatch_unknown(
-                    &state,
-                    operation.operation_id,
-                    "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
-                )
-                .await?;
+        match state.runtime.deploy(&process, &request).await {
+            Ok(accepted) => {
+                let receipt = record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+                Ok(Json(receipt))
             }
-            Err(runtime_failure(error))
+            Err(error) => {
+                if let Some(status) = is_definitive_runtime_rejection(&error) {
+                    record_runtime_rejection(
+                        &state,
+                        operation.operation_id,
+                        status,
+                        "Runtime definitively rejected the deployment request",
+                    )
+                    .await?;
+                } else {
+                    record_dispatch_unknown(
+                        &state,
+                        operation.operation_id,
+                        "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
+                    )
+                    .await?;
+                }
+                Err(runtime_failure(error))
+            }
         }
-    }
+    }).await.map_err(ledger_failure)?
 }
 
 async fn restart_actor(
@@ -696,57 +712,65 @@ async fn restart_actor(
     }
     let process = target(&state, process_id).await?;
     let actor: ActorRef = request.actor.clone();
-    let (operation, duplicate) = record_intent(
-        &state,
-        OperationIntent {
-            idempotency_key: request.idempotency_key,
-            kind: "restart_actor".into(),
-            target: format!(
-                "process:{process_id}/process-generation:{}/actor:{}/generation:{}",
-                request.expected_process_generation, actor.id, actor.generation
-            ),
-            principal: "shared-token:local-operator".into(),
-            request_fingerprint: command_fingerprint(&request)?,
-            safe_summary: format!(
-                "Request restart for actor {} generation {}",
-                actor.id, actor.generation
-            ),
-            correlation_id: None,
-        },
-    )
-    .await?;
-    if duplicate {
-        return replay_mutation(&operation).map(Json);
-    }
-    match state
-        .runtime
-        .restart_actor(&process, &actor, &request)
-        .await
-    {
-        Ok(accepted) => {
-            let receipt = record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
-            Ok(Json(receipt))
+    let permit = state.reconciliation_slots.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "mutation_busy", "mutation capacity exhausted", true)
+    })?;
+    // The worker owns capacity before intent admission and until the single
+    // attempt and its ledger result finish, regardless of HTTP cancellation.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let (operation, duplicate) = record_intent(
+            &state,
+            OperationIntent {
+                idempotency_key: request.idempotency_key,
+                kind: "restart_actor".into(),
+                target: format!(
+                    "process:{process_id}/process-generation:{}/actor:{}/generation:{}",
+                    request.expected_process_generation, actor.id, actor.generation
+                ),
+                principal: "shared-token:local-operator".into(),
+                request_fingerprint: command_fingerprint(&request)?,
+                safe_summary: format!(
+                    "Request restart for actor {} generation {}",
+                    actor.id, actor.generation
+                ),
+                correlation_id: None,
+            },
+        )
+        .await?;
+        if duplicate {
+            return replay_mutation(&operation).map(Json);
         }
-        Err(error) => {
-            if let Some(status) = is_definitive_runtime_rejection(&error) {
-                record_runtime_rejection(
-                    &state,
-                    operation.operation_id,
-                    status,
-                    "Runtime definitively rejected the actor restart request",
-                )
-                .await?;
-            } else {
-                record_dispatch_unknown(
-                    &state,
-                    operation.operation_id,
-                    "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
-                )
-                .await?;
+        match state
+            .runtime
+            .restart_actor(&process, &actor, &request)
+            .await
+        {
+            Ok(accepted) => {
+                let receipt = record_runtime_acceptance(&state, operation.operation_id, &accepted).await?;
+                Ok(Json(receipt))
             }
-            Err(runtime_failure(error))
+            Err(error) => {
+                if let Some(status) = is_definitive_runtime_rejection(&error) {
+                    record_runtime_rejection(
+                        &state,
+                        operation.operation_id,
+                        status,
+                        "Runtime definitively rejected the actor restart request",
+                    )
+                    .await?;
+                } else {
+                    record_dispatch_unknown(
+                        &state,
+                        operation.operation_id,
+                        "Runtime outcome is unknown; inspect the durable operation before any further dispatch",
+                    )
+                    .await?;
+                }
+                Err(runtime_failure(error))
+            }
         }
-    }
+    }).await.map_err(ledger_failure)?
 }
 
 #[derive(Deserialize)]

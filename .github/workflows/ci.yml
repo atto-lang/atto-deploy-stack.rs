@@ -61,6 +61,7 @@ jobs:
           node formal/verify_pending_receipt_recovery.mjs
           python3 formal/verify_reservation_intent.py
           node formal/verify_actor_query_admission.mjs
+          node formal/verify_receipt_required_transitions.mjs
           node formal/verify_atomic_ownership_batch.mjs
           python3 formal/verify_desired_capacity.py
           python3 formal/verify_scale_crash.py

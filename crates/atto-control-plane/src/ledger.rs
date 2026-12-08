@@ -100,6 +100,7 @@ impl OperationRecord {
 
     /// Recover the authoritative receipt identity from durable v2 fields.
     pub fn receipt_identity(&self) -> anyhow::Result<ReceiptIdentity> {
+        anyhow::ensure!(self.runtime_accepted_at_unix_ms.is_some_and(|at| at > 0 && at <= i64::MAX as u64), "invalid durable receipt timestamp");
         // The v2 API records canonical UUIDs in the durable target before dispatch.
         let mut segments = self.target.split('/');
         let process_id = segments
@@ -117,6 +118,8 @@ impl OperationRecord {
                 .ok_or_else(|| anyhow!("missing durable runtime receipt"))?,
             idempotency_key: self.idempotency_key,
         };
+        anyhow::ensure!(!expected.process_id.is_nil() && !expected.process_generation.is_nil()
+            && !expected.runtime_operation_id.is_nil() && !expected.idempotency_key.is_nil(), "invalid durable receipt identity");
         Ok(expected)
     }
 }
@@ -1296,6 +1299,30 @@ mod tests {
         assert_eq!(unchanged.status, OperationStatus::Accepted);
         assert_eq!(unchanged.runtime_operation_id, Some(runtime_id));
         assert_eq!(unchanged.runtime_accepted_at_unix_ms, Some(timestamp));
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
+    }
+
+    #[test]
+    fn receiptless_or_corrupt_legacy_row_cannot_reconcile() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        let boot = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        let runtime = Uuid::new_v4();
+        let mut command = intent(key);
+        command.target = format!("process:{process}/process-generation:{boot}/group:workers");
+        let id = ledger.record_intent(&command).unwrap().0.operation_id;
+        ledger.accept_runtime_operation(id, runtime, 1, "accepted").unwrap();
+        ledger.lock().unwrap().execute(
+            "UPDATE operations SET runtime_accepted_at_unix_ms=0 WHERE operation_id=?1",
+            [id.to_string()],
+        ).unwrap();
+        assert!(ledger.reconcile_observation(id, true, Observation {
+            identity: ReceiptIdentity { process_id: process, process_generation: boot,
+                runtime_operation_id: runtime, idempotency_key: key },
+            sequence: 1, progress: Progress::Converged,
+        }).is_err());
+        assert_eq!(ledger.get_operation(id).unwrap().unwrap().status, OperationStatus::Accepted);
         assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
     }
 
