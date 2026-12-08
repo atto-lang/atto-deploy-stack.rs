@@ -505,6 +505,8 @@ async fn scale_group(
     validate_api_version(request.api_version).map_err(|e| bad_request(e.to_string()))?;
     validate_resource_name(&group).map_err(|e| bad_request(e.to_string()))?;
     validate_replica_count(request.desired_replicas).map_err(|e| bad_request(e.to_string()))?;
+    atto_control_protocol::validate_scale_generation(request.expected_generation)
+        .map_err(|e| bad_request(e.to_string()))?;
     validate_idempotency_key(request.idempotency_key).map_err(|e| bad_request(e.to_string()))?;
     validate_process_generation(request.expected_process_generation)
         .map_err(|e| bad_request(e.to_string()))?;

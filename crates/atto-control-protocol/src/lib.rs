@@ -222,6 +222,8 @@ pub enum ProtocolError {
     InvalidMemoryLimit,
     #[error("process generation must not be the nil UUID")]
     InvalidProcessGeneration,
+    #[error("scale generation must be nonzero and have room to advance")]
+    InvalidScaleGeneration,
 }
 
 pub fn validate_api_version(version: u16) -> Result<(), ProtocolError> {
@@ -279,9 +281,26 @@ pub fn validate_process_generation(generation: ProcessGeneration) -> Result<(), 
     }
 }
 
+/// Scaling must be able to advance the observed group generation without wrapping.
+pub fn validate_scale_generation(generation: u64) -> Result<(), ProtocolError> {
+    if generation == 0 || generation == u64::MAX {
+        Err(ProtocolError::InvalidScaleGeneration)
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_generation_has_room_to_advance() {
+        assert!(validate_scale_generation(0).is_err());
+        assert!(validate_scale_generation(1).is_ok());
+        assert!(validate_scale_generation(u64::MAX - 1).is_ok());
+        assert!(validate_scale_generation(u64::MAX).is_err());
+    }
 
     #[test]
     fn scale_request_round_trips_with_idempotency_and_generation() {

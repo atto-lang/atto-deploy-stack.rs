@@ -71,6 +71,7 @@ fn scale_valid(group: &str, request: &ScaleGroupRequest) -> Result<()> {
     )?;
     validate_resource_name(group)?;
     validate_replica_count(request.desired_replicas)?;
+    atto_control_protocol::validate_scale_generation(request.expected_generation)?;
     Ok(())
 }
 
