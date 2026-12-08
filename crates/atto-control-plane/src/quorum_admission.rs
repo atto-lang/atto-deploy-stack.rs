@@ -147,6 +147,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_limited_frame_releases_connection() {
+        use crate::quorum_rate::{Budget, RequestGate};
+        use tokio::{net::TcpListener, io::AsyncWriteExt};
+        let connections = ConnectionGate::new(1,1).unwrap();
+        // One token, refill at one per second. Use a direct invalid frame so
+        // no network delay is needed to consume the first token.
+        let rate = RequestGate::new(Budget::new(1,1).unwrap(), Budget::new(1,1).unwrap(), 1).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let server = connections.admit(listener.accept().await.unwrap().0).unwrap();
+        client.write_all(&0u16.to_be_bytes()).await.unwrap();
+        let m = crate::phase_one::test_membership([9;16], &[1,2,3]);
+        assert!(matches!(server.receive_limited(&rate, &m, Duration::from_secs(2)).await,
+            Err(LimitedReceiveError::Stream(StreamError::Length))));
+        assert_eq!(connections.0.state.lock().unwrap().active, 0);
+        // Deterministic budget debt is covered by quorum_rate unit tests.
+        // This integration check only asserts immediate release and reuse.
+        let _second = TcpStream::connect(addr).await.unwrap();
+        let server = connections.admit(listener.accept().await.unwrap().0).unwrap();
+        drop(server);
+        assert_eq!(connections.0.state.lock().unwrap().active, 0);
+    }
+
+    #[tokio::test]
     async fn cancelled_receive_releases_connection_slot() {
         use tokio::net::TcpListener;
         let gate = ConnectionGate::new(1,1).unwrap();
