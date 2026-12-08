@@ -47,6 +47,7 @@ jobs:
       - run: python3 formal/verify_runtime_dedup.py
       - run: python3 formal/verify_slot_reconcile.py
       - run: node formal/verify_multislot_capacity.mjs
+      - run: python3 formal/verify_capacity_sqlite.py
       - name: Compile and execute standalone Wasm admission reference
         run: |
           clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=admit -O2 formal/runtime_dedup_admission.c -o /tmp/runtime-dedup.wasm
