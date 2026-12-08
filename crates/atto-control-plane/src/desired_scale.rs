@@ -350,6 +350,73 @@ mod tests {
     }
 
     #[test]
+    fn settlement_preserves_newer_desired_revision() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        let boot = Uuid::new_v4();
+        let mut observed = snapshot(process, boot);
+        ledger.set_desired_scale(process, "workers", 0, 2).unwrap();
+        let Decision::Reserved(ticket) = ledger
+            .reserve_desired_scale(process, "workers", &observed)
+            .unwrap()
+        else {
+            panic!("missing reservation");
+        };
+        ledger.set_desired_scale(process, "workers", 1, 3).unwrap();
+        let key = ticket.request.idempotency_key;
+        let (record, _) = ledger
+            .record_intent(&super::super::OperationIntent {
+                idempotency_key: key,
+                kind: "scale_group".into(),
+                target: format!("process:{process}/process-generation:{boot}/group:workers"),
+                principal: "shared-token:local-operator".into(),
+                request_fingerprint: format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&ticket.request).unwrap())
+                ),
+                safe_summary: "fixture scale".into(),
+                correlation_id: None,
+            })
+            .unwrap();
+        ledger
+            .accept_runtime_operation(record.operation_id, Uuid::new_v4(), 1, "accepted")
+            .unwrap();
+        observed.groups[0].desired_replicas = 2;
+        observed.groups[0].ready_replicas = 2;
+        observed.groups[0].generation = 2;
+        assert!(
+            ledger
+                .settle_desired_scale(process, "workers", key, &observed)
+                .is_err()
+        );
+        ledger
+            .transition(
+                record.operation_id,
+                OperationStatus::Converged,
+                "converged",
+                None,
+                "fixture convergence",
+            )
+            .unwrap();
+        ledger
+            .settle_desired_scale(process, "workers", key, &observed)
+            .unwrap();
+        let row = ledger.desired_scale(process, "workers").unwrap().unwrap();
+        assert_eq!(row.revision, 2);
+        assert_eq!(row.replicas, 3);
+        assert!(row.pending.is_none());
+        let Decision::Reserved(next) = ledger
+            .reserve_desired_scale(process, "workers", &observed)
+            .unwrap()
+        else {
+            panic!("missing next reservation");
+        };
+        assert_ne!(next.request.idempotency_key, key);
+        assert_eq!(next.request.desired_replicas, 3);
+        assert_eq!(next.request.expected_generation, 2);
+    }
+
+    #[test]
     fn cannot_settle_without_receipt_or_with_wrong_key() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let process = Uuid::new_v4();
