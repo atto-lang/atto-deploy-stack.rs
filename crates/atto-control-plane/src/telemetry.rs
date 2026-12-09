@@ -5,6 +5,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 pub mod handoff;
+#[cfg(target_has_atomic = "64")]
+pub mod spsc;
 
 use serde::Serialize;
 use uuid::Uuid;
