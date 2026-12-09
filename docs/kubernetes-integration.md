@@ -30,3 +30,11 @@ Five Rust tests authored, not compiled or executed locally. Reduced-domain JS re
 The pure JSON decoder accepts only apps/v1 Deployment objects with explicit identity, opaque resourceVersion, positive bounded generation and nonnegative signed-32-bit replica counters. Missing status counters defer reconciliation; Kubernetes may legitimately omit zero counters, so scale-from-zero via such observations is not yet supported. Paused deployments and nonzero/malformed terminatingReplicas defer. Absent terminatingReplicas is not a certificate that no pods are terminating. The decoder does not authenticate provenance, bound HTTP response size, inspect owner chains or contact Kubernetes. The executor remains disabled.
 
 Four additional Rust tests authored (nine total), not executed. Synthetic JS reference: 54 fixtures, three allowed growth cases, three mutant variants detected (three mismatches per variant). Reproduce with node formal/kubernetes_observation_v2.js. This is fixture-level evidence, not a Rust refinement proof. Actual read-only kube-rs adapter and live API semantics remain pending.
+
+## Ownership v3
+
+Read-only ownership predicate requires same namespace, exact Pod -> ReplicaSet -> Deployment controller references (kind, API version, name and UID), exactly one controller reference per child, and nondeleting objects. It is not an authorization mechanism or consistent snapshot. Runtime incarnation and actual readiness remain independent observations. Two Rust tests added (11 total), not executed.
+
+Executed synthetic abstract guard model: 1,024 combinations, one admitted, five omission mutants detected (three counterexamples each). Conditional-update abstract model: 36 two-writer scenarios, 54 stale/replacement attempts rejected, assuming atomic UID/version comparison. This does not establish that a Kubernetes API write implements that assumption. Reproduce with node formal/kubernetes_ownership_v3.js. No actual client, mutation, private-source transfer or compiler execution.
+
+Backend parity target: Java, Rust, LLVM, .NET, Cranelift, Wasm, JS, Forge, Wasmtime must preserve process incarnation, actor generation, operation identity, capacity bounds and explicit drain receipts across supervisor adapters. Shared test contract only; no backend changes or execution in this slice.
