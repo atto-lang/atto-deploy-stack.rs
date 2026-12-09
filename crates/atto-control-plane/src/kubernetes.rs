@@ -235,3 +235,57 @@ mod decode_tests {
         }
     }
 }
+
+/// An ownership observation is not a consistent cluster snapshot or a drain receipt.
+/// This helper is read-only and requires objects from a trusted Kubernetes API.
+pub fn belongs_to_deployment(
+    deployment: &Observed<'_>,
+    replica_set: &serde_json::Value,
+    pod: &serde_json::Value,
+) -> bool {
+    fn metadata<'a>(v: &'a serde_json::Value, api: &str, kind: &str,
+        namespace: &str) -> Option<&'a serde_json::Value> {
+        if v.get("apiVersion")?.as_str()? != api || v.get("kind")?.as_str()? != kind {
+            return None;
+        }
+        let m = v.get("metadata")?;
+        if m.get("namespace")?.as_str()? != namespace
+            || m.get("uid")?.as_str()?.is_empty()
+            || m.get("name")?.as_str()?.is_empty()
+            || m.get("deletionTimestamp").is_some_and(|v| !v.is_null())
+        {
+            return None;
+        }
+        Some(m)
+    }
+    fn owner(m: &serde_json::Value, kind: &str, name: &str, uid: &str) -> bool {
+        let Some(refs) = m.get("ownerReferences").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        let mut controllers = refs.iter().filter(|v| {
+            v.get("controller").and_then(|x| x.as_bool()) == Some(true)
+        });
+        let Some(o) = controllers.next() else { return false; };
+        controllers.next().is_none()
+            && o.get("apiVersion").and_then(|v| v.as_str()) == Some("apps/v1")
+            && o.get("kind").and_then(|v| v.as_str()) == Some(kind)
+            && o.get("name").and_then(|v| v.as_str()) == Some(name)
+            && o.get("uid").and_then(|v| v.as_str()) == Some(uid)
+    }
+    if deployment.terminating || deployment.uid.is_empty()
+        || deployment.namespace.is_empty() || deployment.name.is_empty() {
+        return false;
+    }
+    let Some(rs) = metadata(replica_set, "apps/v1", "ReplicaSet", deployment.namespace) else {
+        return false;
+    };
+    let Some(p) = metadata(pod, "v1", "Pod", deployment.namespace) else {
+        return false;
+    };
+    let (Some(rs_name), Some(rs_uid)) = (
+        rs.get("name").and_then(|v| v.as_str()),
+        rs.get("uid").and_then(|v| v.as_str()),
+    ) else { return false; };
+    owner(rs, "Deployment", deployment.name, deployment.uid)
+        && owner(p, "ReplicaSet", rs_name, rs_uid)
+}
