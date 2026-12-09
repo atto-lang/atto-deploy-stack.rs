@@ -289,3 +289,55 @@ pub fn belongs_to_deployment(
     owner(rs, "Deployment", deployment.name, deployment.uid)
         && owner(p, "ReplicaSet", rs_name, rs_uid)
 }
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn fixtures() -> (Value, Value, Value) {
+        let d = json!({"apiVersion":"apps/v1","kind":"Deployment",
+            "metadata":{"namespace":"n","name":"d","uid":"d1","resourceVersion":"opaque","generation":1},
+            "spec":{"replicas":1},"status":{"observedGeneration":1,"replicas":1,
+            "readyReplicas":1,"updatedReplicas":1}});
+        let rs = json!({"apiVersion":"apps/v1","kind":"ReplicaSet",
+            "metadata":{"namespace":"n","name":"rs","uid":"r1","ownerReferences":[
+            {"apiVersion":"apps/v1","kind":"Deployment","name":"d","uid":"d1","controller":true}]}});
+        let p = json!({"apiVersion":"v1","kind":"Pod",
+            "metadata":{"namespace":"n","name":"p","uid":"p1","ownerReferences":[
+            {"apiVersion":"apps/v1","kind":"ReplicaSet","name":"rs","uid":"r1","controller":true}]}});
+        (d, rs, p)
+    }
+
+    #[test]
+    fn exact_chain_and_recreated_objects() {
+        let (d, mut rs, mut p) = fixtures();
+        let observed = decode_deployment(&d).unwrap();
+        assert!(belongs_to_deployment(&observed, &rs, &p));
+        rs["metadata"]["uid"] = json!("r2");
+        assert!(!belongs_to_deployment(&observed, &rs, &p));
+        p["metadata"]["ownerReferences"][0]["uid"] = json!("r2");
+        assert!(belongs_to_deployment(&observed, &rs, &p));
+        rs["metadata"]["ownerReferences"][0]["uid"] = json!("d2");
+        assert!(!belongs_to_deployment(&observed, &rs, &p));
+    }
+
+    #[test]
+    fn namespace_deletion_and_ambiguous_controller() {
+        let (d, rs, p) = fixtures();
+        let observed = decode_deployment(&d).unwrap();
+        let mut changed = p.clone();
+        changed["metadata"]["namespace"] = json!("other");
+        assert!(!belongs_to_deployment(&observed, &rs, &changed));
+        changed = p.clone();
+        changed["metadata"]["deletionTimestamp"] = json!("2026-12-09T00:00:00Z");
+        assert!(!belongs_to_deployment(&observed, &rs, &changed));
+        changed = p.clone();
+        let duplicate = changed["metadata"]["ownerReferences"][0].clone();
+        changed["metadata"]["ownerReferences"].as_array_mut().unwrap().push(duplicate);
+        assert!(!belongs_to_deployment(&observed, &rs, &changed));
+        changed = p;
+        changed["metadata"]["ownerReferences"][0]["controller"] = json!(false);
+        assert!(!belongs_to_deployment(&observed, &rs, &changed));
+    }
+}
