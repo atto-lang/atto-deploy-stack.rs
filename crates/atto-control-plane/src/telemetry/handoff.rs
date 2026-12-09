@@ -120,7 +120,7 @@ impl Consumer {
             if collector.enqueue(event) != Admission::Accepted {
                 break;
             }
-            ring.events.pop_front();
+            let _ = ring.events.pop_front();
             moved += 1;
         }
         Drain::Moved(moved)
