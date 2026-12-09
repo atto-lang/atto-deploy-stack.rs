@@ -109,3 +109,28 @@ corresponding job actually executes successfully.
    producer overhead and collector throughput under saturation.
 
 No cross-organization CI mirror is authorized or required by this change.
+
+## Atomic SPSC reference
+
+On targets with 64-bit atomics, `telemetry::spsc::channel` supplies a second
+handoff implementation. It uses a sentinel slot, separate cache-aligned
+published cursors, and twelve atomic words per fixed-size event. The producer
+checks capacity, writes relaxed payload words, then publishes the tail with
+Release ordering. The consumer acquires the tail, reads the payload, and
+releases the head only after collector admission. The producer acquires that
+head before reuse. No mutex, unsafe code, network I/O or allocation is present
+in the emission method; actual allocator instrumentation is still required.
+The actor runtime should never spin on Full (the stress test retries only to
+verify delivery order). One producer and one consumer are enforced by distinct
+non-cloneable handles. Closing, final drain and reclamation require external
+lifecycle coordination; a dropped consumer is not automatically detected.
+
+Run `node verification/telemetry_spsc_model.js`. The executed sequentially
+consistent abstraction enumerates 371 distinct states and 592 transitions
+across capacities 1, 2, 3 and six events each. Both early-tail-publication
+and ignored-full negative controls are detected. This is not an exhaustive
+Rust weak-memory or compiler-reordering proof. It models two payload words,
+not the full UUID/measurement encoding. Rust tests cover full payload FIFO,
+capacity-one wraparound, invalid admission and 100,000 concurrent events;
+they need executed CI. Loom or an equivalent weak-memory qualification,
+allocation counts, shutdown, backend parity and performance remain open.
