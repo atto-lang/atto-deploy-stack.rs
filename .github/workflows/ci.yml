@@ -27,6 +27,7 @@ jobs:
         run: |
           python3 verification/telemetry_handoff_model.py
           node verification/telemetry_spsc_model.js
+          node verification/telemetry_lifecycle_model.js
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --all-targets
       - run: cargo clippy --workspace --all-targets -- -D warnings
