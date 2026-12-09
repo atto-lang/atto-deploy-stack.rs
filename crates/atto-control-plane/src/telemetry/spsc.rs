@@ -3,7 +3,7 @@
 //! One mutable producer and one mutable consumer; no cloned handles.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::{Admission, Collector, Event, EventKind};
 use super::handoff::{MAX_DRAIN, MAX_HANDOFF};
@@ -107,6 +107,8 @@ struct Ring {
     slots: Box<[Slot]>,
     head: Cursor,
     tail: Cursor,
+    producer_closed: AtomicBool,
+    consumer_closed: AtomicBool,
 }
 
 impl Ring {
@@ -124,6 +126,22 @@ pub struct Counts {
     pub accepted: u64,
     pub invalid: u64,
     pub full: u64,
+    pub disconnected: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Emit {
+    Accepted,
+    Invalid,
+    Full,
+    Disconnected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiveState {
+    Open,
+    Draining,
+    Finished,
 }
 
 pub struct Producer {
@@ -146,6 +164,8 @@ pub fn channel(capacity: usize) -> Option<(Producer, Consumer)> {
         slots: (0..=capacity).map(|_| Slot::new()).collect(),
         head: Cursor(AtomicUsize::new(0)),
         tail: Cursor(AtomicUsize::new(0)),
+        producer_closed: AtomicBool::new(false),
+        consumer_closed: AtomicBool::new(false),
     });
     Some((
         Producer {
@@ -158,30 +178,64 @@ pub fn channel(capacity: usize) -> Option<(Producer, Consumer)> {
 }
 
 impl Producer {
-    pub fn try_emit(&mut self, event: Event) -> Admission {
+    pub fn try_emit(&mut self, event: Event) -> Emit {
+        if self.ring.consumer_closed.load(Ordering::Acquire) {
+            self.counts.disconnected = self.counts.disconnected.saturating_add(1);
+            return Emit::Disconnected;
+        }
         if !event.valid() {
             self.counts.invalid = self.counts.invalid.saturating_add(1);
-            return Admission::Invalid;
+            return Emit::Invalid;
         }
         let next = self.ring.next(self.tail);
         // Acquire pairs with consumer head release before slot reuse.
         if next == self.ring.head.0.load(Ordering::Acquire) {
             self.counts.full = self.counts.full.saturating_add(1);
-            return Admission::Full;
+            return Emit::Full;
         }
         self.ring.slots[self.tail].write(event);
         self.ring.tail.0.store(next, Ordering::Release);
         self.tail = next;
         self.counts.accepted = self.counts.accepted.saturating_add(1);
-        Admission::Accepted
+        Emit::Accepted
     }
 
     pub fn counts(&self) -> Counts {
         self.counts
     }
+
+    /// Consume the producer and publish completion after all prior sends.
+    pub fn finish(self) -> Counts {
+        self.counts
+    }
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        self.ring.producer_closed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Consumer {
+    fn drop(&mut self) {
+        self.ring.consumer_closed.store(true, Ordering::Release);
+    }
 }
 
 impl Consumer {
+    /// Read closure first: observing the producer's release makes its final
+    /// tail publication visible before deciding whether the ring is empty.
+    pub fn state(&self) -> ReceiveState {
+        if !self.ring.producer_closed.load(Ordering::Acquire) {
+            return ReceiveState::Open;
+        }
+        if self.head == self.ring.tail.0.load(Ordering::Acquire) {
+            ReceiveState::Finished
+        } else {
+            ReceiveState::Draining
+        }
+    }
+
     fn peek(&self) -> Option<Event> {
         // Acquire pairs with producer tail publication before reading payload.
         if self.head == self.ring.tail.0.load(Ordering::Acquire) {
@@ -235,8 +289,8 @@ mod tests {
         let (mut producer, mut consumer) = channel(1).unwrap();
         let mut collector = Collector::new(1, 1).unwrap();
         for seq in 0..1_000 {
-            assert_eq!(producer.try_emit(event(seq)), Admission::Accepted);
-            assert_eq!(producer.try_emit(event(seq)), Admission::Full);
+            assert_eq!(producer.try_emit(event(seq)), Emit::Accepted);
+            assert_eq!(producer.try_emit(event(seq)), Emit::Full);
             assert_eq!(consumer.drain(&mut collector, 64), 1);
             assert_eq!(collector.queue.front(), Some(&event(seq)));
             assert_eq!(consumer.drain(&mut collector, 64), 0);
@@ -256,9 +310,9 @@ mod tests {
                 for seq in 0..TOTAL {
                     loop {
                         match producer.try_emit(event(seq)) {
-                            Admission::Accepted => break,
-                            Admission::Full => std::thread::yield_now(),
-                            Admission::Invalid => panic!("valid event rejected"),
+                            Emit::Accepted => break,
+                            Emit::Full => std::thread::yield_now(),
+                            Emit::Invalid | Emit::Disconnected => panic!("valid event rejected"),
                         }
                     }
                 }
@@ -280,13 +334,42 @@ mod tests {
     }
 
     #[test]
+    fn finish_preserves_final_events_until_admitted() {
+        let (mut producer, mut consumer) = channel(2).unwrap();
+        assert_eq!(consumer.state(), ReceiveState::Open);
+        assert_eq!(producer.try_emit(event(1)), Emit::Accepted);
+        assert_eq!(producer.try_emit(event(2)), Emit::Accepted);
+        assert_eq!(producer.finish().accepted, 2);
+        assert_eq!(consumer.state(), ReceiveState::Draining);
+        let mut collector = Collector::new(1, 1).unwrap();
+        assert_eq!(consumer.drain(&mut collector, 2), 1);
+        assert_eq!(consumer.state(), ReceiveState::Draining);
+        assert_eq!(consumer.drain(&mut collector, 2), 0);
+        let _ = collector.prepare().unwrap();
+        assert_eq!(collector.acknowledge(), 1);
+        assert_eq!(consumer.drain(&mut collector, 2), 1);
+        assert_eq!(consumer.state(), ReceiveState::Finished);
+        // Ring completion does not imply remote delivery.
+        assert_eq!(collector.len(), 1);
+    }
+
+    #[test]
+    fn consumer_drop_is_observable_without_waiting() {
+        let (mut producer, consumer) = channel(1).unwrap();
+        drop(consumer);
+        assert_eq!(producer.try_emit(event(1)), Emit::Disconnected);
+        assert_eq!(producer.counts().disconnected, 1);
+        assert_eq!(producer.counts().accepted, 0);
+    }
+
+    #[test]
     fn invalid_does_not_publish() {
         assert!(channel(0).is_none());
         assert!(channel(MAX_HANDOFF + 1).is_none());
         let (mut producer, consumer) = channel(2).unwrap();
         let mut invalid = event(0);
         invalid.sample_weight = 0;
-        assert_eq!(producer.try_emit(invalid), Admission::Invalid);
+        assert_eq!(producer.try_emit(invalid), Emit::Invalid);
         assert!(consumer.peek().is_none());
         assert_eq!(producer.counts().invalid, 1);
     }
