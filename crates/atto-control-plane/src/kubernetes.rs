@@ -116,3 +116,122 @@ mod tests {
         assert_eq!(reconcile(&desired(5), &seen()), Decision::RejectCapacity);
     }
 }
+
+/// Decode only a complete apps/v1 Deployment observation. Missing status
+/// counters (including omitted zero counters) defer reconciliation, not growth.
+/// The caller must separately establish trusted API provenance and bounded input.
+pub fn decode_deployment(value: &serde_json::Value) -> Option<Observed<'_>> {
+    if value.get("apiVersion")?.as_str()? != "apps/v1"
+        || value.get("kind")?.as_str()? != "Deployment"
+    {
+        return None;
+    }
+    let metadata = value.get("metadata")?;
+    let spec = value.get("spec")?;
+    let status = value.get("status")?;
+    let text = |key: &str| metadata.get(key)?.as_str().filter(|s| !s.is_empty());
+    fn count(value: &serde_json::Value, key: &str) -> Option<u32> {
+        let number = value.get(key)?.as_u64()?;
+        u32::try_from(number).ok().filter(|n| *n <= i32::MAX as u32)
+    }
+    let generation = metadata.get("generation")?.as_u64()?;
+    let observed_generation = status.get("observedGeneration")?.as_u64()?;
+    if generation == 0 || generation > i64::MAX as u64
+        || observed_generation > generation
+    {
+        return None;
+    }
+    // A paused Deployment may not reconcile replica changes as expected.
+    match spec.get("paused") {
+        None | Some(serde_json::Value::Bool(false)) => {}
+        _ => return None,
+    }
+    // Conservatively defer if the server reports any terminating replicas.
+    match status.get("terminatingReplicas") {
+        None => {} // optional, not proof that no pods are terminating
+        Some(v) if v.as_u64() == Some(0) => {}
+        _ => return None,
+    }
+    let terminating = metadata.get("deletionTimestamp").is_some_and(|v| !v.is_null());
+    Some(Observed {
+        uid: text("uid")?,
+        namespace: text("namespace")?,
+        name: text("name")?,
+        resource_version: text("resourceVersion")?,
+        generation,
+        observed_generation,
+        spec_replicas: count(spec, "replicas")?,
+        actual_replicas: count(status, "replicas")?,
+        ready_replicas: count(status, "readyReplicas")?,
+        updated_replicas: count(status, "updatedReplicas")?,
+        terminating,
+    })
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn deployment() -> serde_json::Value {
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"uid":"u","namespace":"n","name":"d",
+                "resourceVersion":"opaque","generation":3},
+            "spec":{"replicas":2},
+            "status":{"observedGeneration":3,"replicas":2,
+                "readyReplicas":2,"updatedReplicas":2}
+        })
+    }
+
+    #[test]
+    fn complete_observation_preserves_identity() {
+        let v = deployment();
+        let observed = decode_deployment(&v).unwrap();
+        assert_eq!(observed.uid, "u");
+        assert_eq!(observed.resource_version, "opaque");
+        let desired = Desired { uid:"u", namespace:"n", name:"d",
+            replicas:3, max_replicas:4 };
+        assert_eq!(reconcile(&desired, &observed), Decision::ScaleUp {
+            uid:"u", resource_version:"opaque", replicas:3 });
+    }
+
+    #[test]
+    fn missing_or_invalid_counters_fail_closed() {
+        for field in ["replicas", "readyReplicas", "updatedReplicas", "observedGeneration"] {
+            for invalid in [json!(null), json!(-1), json!("2"), json!(2.5), json!(4294967296_u64)] {
+                let mut v = deployment();
+                v["status"][field] = invalid;
+                assert!(decode_deployment(&v).is_none(), "{field}");
+            }
+            let mut v = deployment();
+            v["status"].as_object_mut().unwrap().remove(field);
+            assert!(decode_deployment(&v).is_none(), "{field}");
+        }
+    }
+
+    #[test]
+    fn lifecycle_guards() {
+        let mut v = deployment();
+        v["spec"]["paused"] = json!(true);
+        assert!(decode_deployment(&v).is_none());
+        v = deployment();
+        v["status"]["terminatingReplicas"] = json!(1);
+        assert!(decode_deployment(&v).is_none());
+        v = deployment();
+        v["metadata"]["deletionTimestamp"] = json!("2026-12-09T00:00:00Z");
+        assert!(decode_deployment(&v).unwrap().terminating);
+    }
+
+    #[test]
+    fn wrong_kind_or_missing_identity_fails_closed() {
+        let mut v = deployment();
+        v["kind"] = json!("StatefulSet");
+        assert!(decode_deployment(&v).is_none());
+        for field in ["uid", "namespace", "name", "resourceVersion"] {
+            let mut v = deployment();
+            v["metadata"][field] = json!("");
+            assert!(decode_deployment(&v).is_none(), "{field}");
+        }
+    }
+}
