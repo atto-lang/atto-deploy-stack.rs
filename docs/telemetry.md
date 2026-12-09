@@ -24,9 +24,16 @@ integration. Existing SQLite command/audit durability is unchanged.
   inserts. The endpoint is trusted operator configuration, not event input.
   TLS is required except literal loopback HTTP for local development.
   Configure least-privilege credentials outside source control.
-- The collector has exclusive mutable ownership during flush. It is not a
-  concurrent runtime queue, lock-free ring, or zero-GC implementation.
-  Serialization allocates on the collector side.
+- The collector has exclusive mutable ownership during flush. Serialization
+  allocates on the collector side. The separate `telemetry::handoff` reference
+  provides single-owner producer and consumer handles, preallocated storage,
+  a non-waiting `try_lock` admission path and a 64-event drain budget. This is
+  not lock-free or a proof of allocation behavior on every runtime backend.
+- Handoff capacity is 1–4,096 events per worker. Contention, saturation,
+  invalid events and mutex poisoning have separate producer-side counters.
+  Consumers retain the FIFO prefix when the collector is full. No lock is
+  held during network I/O. Shutdown and producer-counter collection still
+  require explicit integration.
 
 ## Storage and queries
 
@@ -67,13 +74,29 @@ The Rust tests enumerate 16,384 seven-operation histories, comparing queue
 transitions and retry bytes against a small reference model. They are bounded
 tests, not an unbounded proof or an executed CI receipt.
 
+## Qualification additions
+
+`verification/telemetry_handoff_model.py` enumerates 279,936 sequential
+histories (1,959,552 transitions) of two bounded queues, admission, draining,
+prepare, acknowledge and failed admission. The model checks FIFO conservation,
+capacity and retry-prefix preservation; it does not model actual Rust mutex
+scheduling or network failure. Run with Python 3.
+
+The Rust CI now includes an isolated ClickHouse 25.8 service, with disposable
+local test credentials. It applies the reference DDL and runs the ignored
+`clickhouse_telemetry` integration test for rejection, successful retry and
+duplicate-aware queries. The duplicate case intentionally reinserts one event;
+it does not simulate a lost response. The service image uses a version-series
+tag rather than a digest. Live qualification is not established until the
+corresponding job actually executes successfully.
+
 ## Rollout
 
 1. Qualify Rust formatting, tests and clippy at the exact PR head.
 2. Run a real ClickHouse integration test: schema, JSONEachRow, rejection,
    retry after lost response, duplicate-aware queries, timeout, and TTL.
-3. Add a bounded producer-to-collector handoff with no allocations after
-   initialization; define drop accounting, shutdown and cancellation.
+3. Qualify the reference bounded producer handoff and measure allocations;
+   implement runtime-specific nonblocking paths, shutdown and cancellation.
 4. Specify canonical wire events in the standard library and shared parity
    fixtures for Java, Rust, LLVM, .NET, Cranelift, Wasm, JS, Forge and Wasmtime.
 5. Instrument actor lifecycle, mailboxes, scheduling and memory in runtime
