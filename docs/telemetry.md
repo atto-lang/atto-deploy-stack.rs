@@ -122,8 +122,11 @@ head before reuse. No mutex, unsafe code, network I/O or allocation is present
 in the emission method; actual allocator instrumentation is still required.
 The actor runtime should never spin on Full (the stress test retries only to
 verify delivery order). One producer and one consumer are enforced by distinct
-non-cloneable handles. Closing, final drain and reclamation require external
-lifecycle coordination; a dropped consumer is not automatically detected.
+non-cloneable handles. Producer finish/drop now publishes closure; the consumer distinguishes Open,
+Draining and Finished. Consumer drop publishes disconnection. An emission
+racing with disconnect may still be accepted; abrupt consumer exit can lose
+queued events. Finished means local handoff empty, not remote delivery.
+External lifecycle coordination is still needed for collector final flush.
 
 Run `node verification/telemetry_spsc_model.js`. The executed sequentially
 consistent abstraction enumerates 371 distinct states and 592 transitions
@@ -133,4 +136,32 @@ Rust weak-memory or compiler-reordering proof. It models two payload words,
 not the full UUID/measurement encoding. Rust tests cover full payload FIFO,
 capacity-one wraparound, invalid admission and 100,000 concurrent events;
 they need executed CI. Loom or an equivalent weak-memory qualification,
-allocation counts, shutdown, backend parity and performance remain open.
+allocation counts, coordinated process shutdown, backend parity and performance remain open.
+
+## Shutdown and retry gate
+
+The atomic producer exposes `finish(self)`, returning final local counters
+while Drop publishes producer closure with Release ordering. Consumer state
+acquires closure before reading the final tail; closure cannot turn queued
+events into an empty completed handoff. A dropped consumer sets a flag and
+observed disconnection rejects subsequent emissions without waiting.
+Concurrent disconnection is not a transactional delivery guarantee.
+
+`telemetry::retry::RetryGate` is a collector-side, opt-in scheduling gate.
+Transient HTTP failures (408, 429, 5xx) and ambiguous transport/body errors
+trigger exponential delay from 250 ms to a 30-second cap. Other failures
+block automatic retries until an explicit operator reset. The gate reserves
+the request budget (10 seconds) plus delay before awaiting an export, so a
+cancelled attempt retains both its batch and its cooldown. Successful
+completion resets the gate. It neither spawns tasks nor sleeps; a caller
+must schedule attempts and may drain rings between attempts. It does not
+implement jitter, Retry-After, a durable spool, or an overall retry limit.
+
+The executable lifecycle abstraction explores 262,144 six-operation
+histories and 1,572,864 transitions, checking queue capacity, conservation,
+control-operation nonmutation and bounded deadlines. Its abstract time and
+disconnect semantics are not a weak-memory or real HTTP proof. Rust tests
+cover producer completion, consumer disconnect, cooldown after cancellation,
+transient recovery and explicit operator reset; exact-head execution remains
+required. Overall final-flush deadline and abandoned event accounting remain
+runtime integration tasks.
