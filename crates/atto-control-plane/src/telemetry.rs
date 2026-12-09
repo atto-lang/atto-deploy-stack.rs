@@ -4,6 +4,8 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+pub mod handoff;
+
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -142,7 +144,7 @@ impl Collector {
 
     fn acknowledge(&mut self) -> usize {
         let count = self.pending;
-        self.queue.drain(..count);
+        drop(self.queue.drain(..count));
         self.pending = 0;
         self.counters.acknowledged = self.counters.acknowledged.saturating_add(count as u64);
         count
@@ -174,10 +176,7 @@ pub struct ClickHouseSink {
 }
 
 impl ClickHouseSink {
-    pub fn new(
-        endpoint: url::Url,
-        credentials: Option<(String, String)>,
-    ) -> Result<Self, ExportError> {
+    pub fn new(endpoint: url::Url, credentials: Option<(String, String)>) -> Result<Self, ExportError> {
         let loopback = match endpoint.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -342,7 +341,7 @@ mod tests {
                     }
                     2 => {
                         assert_eq!(queue.acknowledge(), pending);
-                        model.drain(..pending);
+                        drop(model.drain(..pending));
                         pending = 0;
                         prior = None;
                     }
