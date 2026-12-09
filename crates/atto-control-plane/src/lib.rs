@@ -4,6 +4,7 @@ pub mod api;
 pub mod auth;
 pub mod config;
 pub mod ledger;
+pub mod kubernetes;
 pub mod runtime;
 pub mod ui;
 
