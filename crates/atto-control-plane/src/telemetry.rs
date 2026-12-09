@@ -176,13 +176,18 @@ pub struct ClickHouseSink {
 }
 
 impl ClickHouseSink {
-    pub fn new(endpoint: url::Url, credentials: Option<(String, String)>) -> Result<Self, ExportError> {
+    pub fn new(
+        endpoint: url::Url,
+        credentials: Option<(String, String)>,
+    ) -> Result<Self, ExportError> {
         let loopback = match endpoint.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             _ => false,
         };
-        if !(endpoint.scheme() == "https" || endpoint.scheme() == "http" && loopback)
+        let allowed_scheme =
+            endpoint.scheme() == "https" || endpoint.scheme() == "http" && loopback;
+        if !allowed_scheme
             || endpoint.host().is_none()
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
