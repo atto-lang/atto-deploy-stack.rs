@@ -24,3 +24,9 @@ A future adapter must enforce UID and resourceVersion atomically on the write, r
 ## Evidence
 
 Five Rust tests authored, not compiled or executed locally. Reduced-domain JS reference function executed: 600,000 cases, 20 growth decisions, 40 blocked stable shrink decisions. The model shares the planner's decision rules; it is not a proof of Kubernetes behavior or Rust implementation equivalence. Reproduce with node formal/kubernetes_reconcile_v1.js. No live cluster qualification or cross-organization source transfer.
+
+## Observation decoding v2
+
+The pure JSON decoder accepts only apps/v1 Deployment objects with explicit identity, opaque resourceVersion, positive bounded generation and nonnegative signed-32-bit replica counters. Missing status counters defer reconciliation; Kubernetes may legitimately omit zero counters, so scale-from-zero via such observations is not yet supported. Paused deployments and nonzero/malformed terminatingReplicas defer. Absent terminatingReplicas is not a certificate that no pods are terminating. The decoder does not authenticate provenance, bound HTTP response size, inspect owner chains or contact Kubernetes. The executor remains disabled.
+
+Four additional Rust tests authored (nine total), not executed. Synthetic JS reference: 54 fixtures, three allowed growth cases, three mutant variants detected (three mismatches per variant). Reproduce with node formal/kubernetes_observation_v2.js. This is fixture-level evidence, not a Rust refinement proof. Actual read-only kube-rs adapter and live API semantics remain pending.
