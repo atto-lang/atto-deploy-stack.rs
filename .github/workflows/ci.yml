@@ -25,3 +25,39 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --all-targets
       - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  clickhouse-telemetry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_USER: atto_ci
+          CLICKHOUSE_PASSWORD: atto-ci-disposable-only
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+    env:
+      ATTO_TEST_CLICKHOUSE_USER: atto_ci
+      ATTO_TEST_CLICKHOUSE_PASSWORD: atto-ci-disposable-only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Wait for disposable ClickHouse
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl --silent --fail --max-time 2 --user "$ATTO_TEST_CLICKHOUSE_USER:$ATTO_TEST_CLICKHOUSE_PASSWORD" --data-binary "SELECT 1" http://127.0.0.1:8123/; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Apply schema
+        env:
+          CLICKHOUSE_CONTAINER: ${{ job.services.clickhouse.id }}
+        run: |
+          docker exec -i "$CLICKHOUSE_CONTAINER" clickhouse-client --user "$ATTO_TEST_CLICKHOUSE_USER" --password "$ATTO_TEST_CLICKHOUSE_PASSWORD" --multiquery < deploy/clickhouse/events-v1.sql
+      - name: Exercise live insert, rejection, retry and duplicate query
+        run: cargo test -p atto-control-plane --test clickhouse_telemetry -- --ignored
