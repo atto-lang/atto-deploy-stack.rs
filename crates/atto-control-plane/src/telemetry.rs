@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 pub mod handoff;
+pub mod retry;
 #[cfg(target_has_atomic = "64")]
 pub mod spsc;
 
