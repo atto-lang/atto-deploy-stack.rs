@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const MAX_SUMMARY_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -178,6 +178,75 @@ pub struct OperationLedger {
 
 impl OperationLedger {
 
+    /// Reserve one growth operation against a current enrolled policy. This
+    /// records local admission only: it does not authorize or perform remote I/O.
+    /// This draft intentionally has no release path until remote outcome
+    /// attribution is specified. Recovery must never automatically redispatch.
+    pub fn reserve_kubernetes_growth(
+        &self,
+        key: &KubernetesPolicyKey,
+        cluster_id: Uuid,
+        operation_id: Uuid,
+        seen: &crate::kubernetes::Observed<'_>,
+    ) -> anyhow::Result<()> {
+        key.validate()?;
+        if cluster_id != key.cluster_id || operation_id.is_nil() {
+            bail!("invalid Kubernetes reservation identity");
+        }
+        validate_field("resource version", seen.resource_version, 256)?;
+        let generation = i64::try_from(seen.generation)
+            .context("Kubernetes generation exceeds signed range")?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let policy = read_kubernetes_policy(&tx, key)?;
+        let desired = crate::kubernetes::Desired {
+            uid: &key.deployment_uid,
+            namespace: &key.namespace,
+            name: &key.name,
+            replicas: policy.replicas,
+            max_replicas: policy.max_replicas,
+        };
+        let crate::kubernetes::Decision::ScaleUp { replicas, .. } =
+            crate::kubernetes::reconcile(&desired, seen)
+        else {
+            bail!("Kubernetes observation does not admit growth");
+        };
+        let epoch = policy.epoch.get().to_be_bytes();
+        tx.execute(
+            "INSERT INTO kubernetes_growth_reservation_v1
+             (cluster_id,deployment_uid,operation_id,epoch,resource_version,generation,
+              previous_replicas,target_replicas,state)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'reserved')",
+            params![key.cluster_id.to_string(), key.deployment_uid, operation_id.to_string(),
+                epoch.as_slice(), seen.resource_version, generation, seen.spec_replicas, replicas],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mark possible dispatch as uncertain. No retry or release follows.
+    pub fn mark_kubernetes_growth_uncertain(
+        &self,
+        key: &KubernetesPolicyKey,
+        operation_id: Uuid,
+    ) -> anyhow::Result<()> {
+        key.validate()?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        read_kubernetes_policy(&tx, key)?;
+        let changed = tx.execute(
+            "UPDATE kubernetes_growth_reservation_v1 SET state='uncertain'
+             WHERE cluster_id=?1 AND deployment_uid=?2 AND operation_id=?3",
+            params![key.cluster_id.to_string(), key.deployment_uid, operation_id.to_string()],
+        )?;
+        if changed != 1 {
+            bail!("no matching Kubernetes reservation");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+
     /// Explicit enrollment only. An existing identity cannot be reset to epoch one.
     pub fn enroll_kubernetes_policy(
         &self,
@@ -221,6 +290,15 @@ impl OperationLedger {
         validate_kubernetes_capacity(replicas, max_replicas)?;
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reserved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kubernetes_growth_reservation_v1
+             WHERE cluster_id=?1 AND deployment_uid=?2)",
+            params![key.cluster_id.to_string(), key.deployment_uid],
+            |row| row.get(0),
+        )?;
+        if reserved {
+            bail!("Kubernetes growth reservation requires resolution before policy revision");
+        }
         let current = read_kubernetes_policy(&tx, key)?;
         if current.epoch != expected {
             bail!("stale Kubernetes policy epoch");
@@ -327,6 +405,19 @@ impl OperationLedger {
                 replicas INTEGER NOT NULL CHECK(replicas BETWEEN 0 AND 2147483647),
                 max_replicas INTEGER NOT NULL CHECK(max_replicas BETWEEN replicas AND 2147483647),
                 PRIMARY KEY(cluster_id, deployment_uid)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS kubernetes_growth_reservation_v1 (
+                cluster_id TEXT NOT NULL,
+                deployment_uid TEXT NOT NULL,
+                operation_id TEXT NOT NULL UNIQUE,
+                epoch BLOB NOT NULL CHECK(typeof(epoch)='blob' AND length(epoch)=8 AND epoch != X'0000000000000000'),
+                resource_version TEXT NOT NULL,
+                generation INTEGER NOT NULL CHECK(generation > 0),
+                previous_replicas INTEGER NOT NULL CHECK(previous_replicas BETWEEN 0 AND 2147483647),
+                target_replicas INTEGER NOT NULL CHECK(target_replicas > previous_replicas AND target_replicas <= 2147483647),
+                state TEXT NOT NULL CHECK(state IN ('reserved','uncertain')),
+                PRIMARY KEY(cluster_id,deployment_uid),
+                FOREIGN KEY(cluster_id,deployment_uid) REFERENCES kubernetes_policy_v1(cluster_id,deployment_uid)
             ) STRICT;
             CREATE INDEX IF NOT EXISTS audit_events_time_idx
                 ON audit_events(occurred_at_unix_ms DESC, sequence DESC);
