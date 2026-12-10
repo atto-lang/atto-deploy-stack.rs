@@ -453,3 +453,117 @@ mod intent_tests {
         assert!(GrowthIntent::plan(&d, &s, epoch(1)).is_none());
     }
 }
+
+/// A locally planned intent bound to an independently identified cluster and
+/// an enrolled durable policy. No network write is enabled by this type.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EnrolledGrowthIntent {
+    key: crate::ledger::KubernetesPolicyKey,
+    intent: GrowthIntent,
+}
+
+impl EnrolledGrowthIntent {
+    /// The caller must obtain cluster_id and seen from the same trusted API.
+    pub fn plan(
+        ledger: &crate::ledger::OperationLedger,
+        key: &crate::ledger::KubernetesPolicyKey,
+        cluster_id: uuid::Uuid,
+        seen: &Observed<'_>,
+    ) -> anyhow::Result<Option<Self>> {
+        if cluster_id != key.cluster_id || cluster_id.is_nil() {
+            anyhow::bail!("Kubernetes cluster identity mismatch");
+        }
+        let policy = ledger.kubernetes_policy(key)?;
+        let desired = Desired {
+            uid: &key.deployment_uid,
+            namespace: &key.namespace,
+            name: &key.name,
+            replicas: policy.replicas,
+            max_replicas: policy.max_replicas,
+        };
+        Ok(GrowthIntent::plan(&desired, seen, policy.epoch).map(|intent| Self {
+            key: key.clone(),
+            intent,
+        }))
+    }
+
+    /// Re-read the durable policy and compare the complete scoped intent.
+    /// A positive result is only a point-in-time observation, not a permit
+    /// to write later. Policy changes and remote writes still need coordination.
+    pub fn still_current(
+        &self,
+        ledger: &crate::ledger::OperationLedger,
+        key: &crate::ledger::KubernetesPolicyKey,
+        cluster_id: uuid::Uuid,
+        seen: &Observed<'_>,
+    ) -> anyhow::Result<bool> {
+        if &self.key != key {
+            return Ok(false);
+        }
+        Ok(Self::plan(ledger, key, cluster_id, seen)?.as_ref() == Some(self))
+    }
+}
+
+#[cfg(test)]
+mod enrolled_intent_tests {
+    use super::*;
+    use crate::ledger::{KubernetesPolicyKey, OperationLedger};
+
+    fn key() -> KubernetesPolicyKey {
+        KubernetesPolicyKey {
+            cluster_id: uuid::Uuid::new_v4(),
+            deployment_uid: "d".into(),
+            namespace: "n".into(),
+            name: "app".into(),
+        }
+    }
+
+    fn observation() -> Observed<'static> {
+        Observed {
+            uid: "d", namespace: "n", name: "app", resource_version: "opaque",
+            generation: 1, observed_generation: 1, spec_replicas: 1,
+            actual_replicas: 1, ready_replicas: 1, updated_replicas: 1,
+            terminating: false,
+        }
+    }
+
+    #[test]
+    fn enrolled_intent_rejects_aba_after_reopening_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let ledger = OperationLedger::open(&path).unwrap();
+        let key = key();
+        let seen = observation();
+        assert!(EnrolledGrowthIntent::plan(&ledger, &key, key.cluster_id, &seen).is_err());
+        let first = ledger.enroll_kubernetes_policy(&key, 2, 4).unwrap();
+        let intent = EnrolledGrowthIntent::plan(&ledger, &key, key.cluster_id, &seen)
+            .unwrap().unwrap();
+        let second = ledger.revise_kubernetes_policy(&key, first.epoch, 3, 4).unwrap();
+        drop(ledger);
+        let ledger = OperationLedger::open(&path).unwrap();
+        ledger.revise_kubernetes_policy(&key, second.epoch, 2, 4).unwrap();
+        assert!(!intent.still_current(&ledger, &key, key.cluster_id, &seen).unwrap());
+        let fresh = EnrolledGrowthIntent::plan(&ledger, &key, key.cluster_id, &seen)
+            .unwrap().unwrap();
+        assert!(fresh.still_current(&ledger, &key, key.cluster_id, &seen).unwrap());
+    }
+
+    #[test]
+    fn enrolled_intent_never_crosses_cluster_scope() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let a = key();
+        let mut b = a.clone();
+        b.cluster_id = uuid::Uuid::new_v4();
+        let seen = observation();
+        ledger.enroll_kubernetes_policy(&a, 2, 4).unwrap();
+        ledger.enroll_kubernetes_policy(&b, 2, 4).unwrap();
+        let intent = EnrolledGrowthIntent::plan(&ledger, &a, a.cluster_id, &seen)
+            .unwrap().unwrap();
+        assert!(EnrolledGrowthIntent::plan(&ledger, &a, b.cluster_id, &seen).is_err());
+        assert!(!intent.still_current(&ledger, &b, b.cluster_id, &seen).unwrap());
+        let mut changed = observation();
+        changed.uid = "replacement";
+        assert!(EnrolledGrowthIntent::plan(&ledger, &a, a.cluster_id, &changed)
+            .unwrap().is_none());
+    }
+}
