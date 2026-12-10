@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const MAX_SUMMARY_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -121,11 +121,127 @@ pub struct AuditPage {
     pub next_cursor: Option<i64>,
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KubernetesPolicyKey {
+    pub cluster_id: Uuid,
+    pub deployment_uid: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+impl KubernetesPolicyKey {
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.cluster_id.is_nil() {
+            bail!("missing Kubernetes cluster identity");
+        }
+        validate_field("deployment UID", &self.deployment_uid, 128)?;
+        validate_field("namespace", &self.namespace, 253)?;
+        validate_field("deployment name", &self.name, 253)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KubernetesPolicy {
+    pub epoch: std::num::NonZeroU64,
+    pub replicas: u32,
+    pub max_replicas: u32,
+}
+
+fn validate_kubernetes_capacity(replicas: u32, max_replicas: u32) -> anyhow::Result<()> {
+    if replicas > max_replicas || max_replicas > i32::MAX as u32 {
+        bail!("invalid Kubernetes capacity");
+    }
+    Ok(())
+}
+
+fn read_kubernetes_policy(
+    connection: &Connection,
+    key: &KubernetesPolicyKey,
+) -> anyhow::Result<KubernetesPolicy> {
+    let (bytes, replicas, max_replicas): (Vec<u8>, u32, u32) = connection.query_row(
+        "SELECT epoch,replicas,max_replicas FROM kubernetes_policy_v1
+         WHERE cluster_id=?1 AND deployment_uid=?2 AND namespace=?3 AND name=?4",
+        params![key.cluster_id.to_string(), key.deployment_uid, key.namespace, key.name],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).context("read enrolled Kubernetes policy")?;
+    let bytes: [u8; 8] = bytes.try_into().map_err(|_| anyhow!("invalid policy epoch length"))?;
+    let epoch = std::num::NonZeroU64::new(u64::from_be_bytes(bytes))
+        .context("invalid zero policy epoch")?;
+    validate_kubernetes_capacity(replicas, max_replicas)?;
+    Ok(KubernetesPolicy { epoch, replicas, max_replicas })
+}
+
 pub struct OperationLedger {
     connection: Mutex<Connection>,
 }
 
 impl OperationLedger {
+
+    /// Explicit enrollment only. An existing identity cannot be reset to epoch one.
+    pub fn enroll_kubernetes_policy(
+        &self,
+        key: &KubernetesPolicyKey,
+        replicas: u32,
+        max_replicas: u32,
+    ) -> anyhow::Result<KubernetesPolicy> {
+        key.validate()?;
+        validate_kubernetes_capacity(replicas, max_replicas)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let epoch = 1_u64.to_be_bytes();
+        tx.execute(
+            "INSERT INTO kubernetes_policy_v1
+             (cluster_id,deployment_uid,namespace,name,epoch,replicas,max_replicas)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![key.cluster_id.to_string(), key.deployment_uid, key.namespace,
+                key.name, epoch.as_slice(), replicas, max_replicas],
+        )?;
+        tx.commit()?;
+        Ok(KubernetesPolicy { epoch: std::num::NonZeroU64::MIN, replicas, max_replicas })
+    }
+
+    /// Read a previously enrolled policy. Missing or mismatched identity fails closed.
+    pub fn kubernetes_policy(&self, key: &KubernetesPolicyKey) -> anyhow::Result<KubernetesPolicy> {
+        key.validate()?;
+        let connection = self.lock()?;
+        read_kubernetes_policy(&connection, key)
+    }
+
+    /// Serialize updates across connections and commit before returning a new epoch.
+    /// Even identical values consume a revision. No automatic enrollment on recovery.
+    pub fn revise_kubernetes_policy(
+        &self,
+        key: &KubernetesPolicyKey,
+        expected: std::num::NonZeroU64,
+        replicas: u32,
+        max_replicas: u32,
+    ) -> anyhow::Result<KubernetesPolicy> {
+        key.validate()?;
+        validate_kubernetes_capacity(replicas, max_replicas)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = read_kubernetes_policy(&tx, key)?;
+        if current.epoch != expected {
+            bail!("stale Kubernetes policy epoch");
+        }
+        let next = crate::kubernetes::next_policy_epoch(expected)
+            .context("Kubernetes policy epoch exhausted")?;
+        let old_bytes = expected.get().to_be_bytes();
+        let next_bytes = next.get().to_be_bytes();
+        let changed = tx.execute(
+            "UPDATE kubernetes_policy_v1 SET epoch=?1,replicas=?2,max_replicas=?3
+             WHERE cluster_id=?4 AND deployment_uid=?5 AND namespace=?6 AND name=?7 AND epoch=?8",
+            params![next_bytes.as_slice(), replicas, max_replicas, key.cluster_id.to_string(),
+                key.deployment_uid, key.namespace, key.name, old_bytes.as_slice()],
+        )?;
+        if changed != 1 {
+            bail!("Kubernetes policy update lost its precondition");
+        }
+        tx.commit()?;
+        Ok(KubernetesPolicy { epoch: next, replicas, max_replicas })
+    }
+
     /// Open or create a durable ledger at `path`. Parent directories must
     /// already exist so deployment setup remains explicit.
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -202,6 +318,16 @@ impl OperationLedger {
                 correlation_id TEXT,
                 safe_summary TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS kubernetes_policy_v1 (
+                cluster_id TEXT NOT NULL,
+                deployment_uid TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                name TEXT NOT NULL,
+                epoch BLOB NOT NULL CHECK(typeof(epoch)='blob' AND length(epoch)=8 AND epoch != X'0000000000000000'),
+                replicas INTEGER NOT NULL CHECK(replicas BETWEEN 0 AND 2147483647),
+                max_replicas INTEGER NOT NULL CHECK(max_replicas BETWEEN replicas AND 2147483647),
+                PRIMARY KEY(cluster_id, deployment_uid)
+            ) STRICT;
             CREATE INDEX IF NOT EXISTS audit_events_time_idx
                 ON audit_events(occurred_at_unix_ms DESC, sequence DESC);
             CREATE INDEX IF NOT EXISTS audit_events_operation_idx
