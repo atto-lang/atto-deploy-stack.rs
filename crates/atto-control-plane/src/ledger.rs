@@ -1604,3 +1604,44 @@ mod kubernetes_policy_tests {
         assert_eq!(a.kubernetes_policy(&key).unwrap().epoch.get(), 2);
     }
 }
+
+#[cfg(test)]
+mod kubernetes_reservation_tests {
+    use super::*;
+    use crate::kubernetes::Observed;
+
+    #[test]
+    fn reservation_blocks_replay_and_policy_change_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let key = KubernetesPolicyKey {
+            cluster_id: Uuid::new_v4(), deployment_uid: "d".into(),
+            namespace: "n".into(), name: "app".into(),
+        };
+        let seen = Observed {
+            uid: "d", namespace: "n", name: "app", resource_version: "opaque",
+            generation: 1, observed_generation: 1, spec_replicas: 1,
+            actual_replicas: 1, ready_replicas: 1, updated_replicas: 1,
+            terminating: false,
+        };
+        let ledger = OperationLedger::open(&path).unwrap();
+        let policy = ledger.enroll_kubernetes_policy(&key, 2, 4).unwrap();
+        let op = Uuid::new_v4();
+        assert!(ledger.reserve_kubernetes_growth(&key, Uuid::new_v4(), op, &seen).is_err());
+        ledger.reserve_kubernetes_growth(&key, key.cluster_id, op, &seen).unwrap();
+        drop(ledger);
+        let ledger = OperationLedger::open(&path).unwrap();
+        assert!(ledger.reserve_kubernetes_growth(&key, key.cluster_id, op, &seen).is_err());
+        assert!(ledger.reserve_kubernetes_growth(&key, key.cluster_id, Uuid::new_v4(), &seen).is_err());
+        assert!(ledger.revise_kubernetes_policy(&key, policy.epoch, 3, 4).is_err());
+        assert!(ledger.mark_kubernetes_growth_uncertain(&key, Uuid::new_v4()).is_err());
+        ledger.mark_kubernetes_growth_uncertain(&key, op).unwrap();
+        assert!(ledger.revise_kubernetes_policy(&key, policy.epoch, 3, 4).is_err());
+        let connection = ledger.lock().unwrap();
+        let state: String = connection.query_row(
+            "SELECT state FROM kubernetes_growth_reservation_v1 WHERE operation_id=?1",
+            [op.to_string()], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(state, "uncertain");
+    }
+}
