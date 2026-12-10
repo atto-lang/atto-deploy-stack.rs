@@ -1453,3 +1453,63 @@ mod tests {
         assert_eq!(std::fs::read(&real_path).unwrap(), b"not a database");
     }
 }
+
+#[cfg(test)]
+mod kubernetes_policy_tests {
+    use super::*;
+
+    fn key() -> KubernetesPolicyKey {
+        KubernetesPolicyKey {
+            cluster_id: Uuid::new_v4(),
+            deployment_uid: "deployment-uid".into(),
+            namespace: "default".into(),
+            name: "runtime".into(),
+        }
+    }
+
+    #[test]
+    fn policy_revision_survives_reopen_and_rejects_aba() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let key = key();
+        let ledger = OperationLedger::open(&path).unwrap();
+        let first = ledger.enroll_kubernetes_policy(&key, 2, 4).unwrap();
+        assert!(ledger.enroll_kubernetes_policy(&key, 2, 4).is_err());
+        let second = ledger.revise_kubernetes_policy(&key, first.epoch, 3, 4).unwrap();
+        drop(ledger);
+        let ledger = OperationLedger::open(&path).unwrap();
+        assert_eq!(ledger.kubernetes_policy(&key).unwrap(), second);
+        let third = ledger.revise_kubernetes_policy(&key, second.epoch, 2, 4).unwrap();
+        assert_eq!(third.epoch.get(), 3);
+        assert!(ledger.revise_kubernetes_policy(&key, first.epoch, 2, 4).is_err());
+        let mut wrong = key.clone();
+        wrong.namespace = "other".into();
+        assert!(ledger.kubernetes_policy(&wrong).is_err());
+        assert!(ledger.revise_kubernetes_policy(&key, third.epoch, 5, 4).is_err());
+        assert_eq!(ledger.kubernetes_policy(&key).unwrap(), third);
+    }
+
+    #[test]
+    fn two_connections_cannot_commit_same_expected_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let key = key();
+        let a = OperationLedger::open(&path).unwrap();
+        let initial = a.enroll_kubernetes_policy(&key, 1, 4).unwrap();
+        let b = OperationLedger::open(&path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (x, y) = std::thread::scope(|scope| {
+            let x = scope.spawn(|| {
+                barrier.wait();
+                a.revise_kubernetes_policy(&key, initial.epoch, 2, 4).is_ok()
+            });
+            let y = scope.spawn(|| {
+                barrier.wait();
+                b.revise_kubernetes_policy(&key, initial.epoch, 3, 4).is_ok()
+            });
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        assert_ne!(x, y);
+        assert_eq!(a.kubernetes_policy(&key).unwrap().epoch.get(), 2);
+    }
+}
