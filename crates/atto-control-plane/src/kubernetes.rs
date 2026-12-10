@@ -341,3 +341,88 @@ mod ownership_tests {
         assert!(!belongs_to_deployment(&observed, &rs, &changed));
     }
 }
+
+/// Owned intent records the complete object identity and policy at planning time.
+/// It is deliberately not a request to the Kubernetes API.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GrowthIntent {
+    uid: String,
+    namespace: String,
+    name: String,
+    resource_version: String,
+    generation: u64,
+    previous_replicas: u32,
+    target_replicas: u32,
+    max_replicas: u32,
+}
+
+impl GrowthIntent {
+    pub fn plan(desired: &Desired<'_>, seen: &Observed<'_>) -> Option<Self> {
+        let Decision::ScaleUp { replicas, .. } = reconcile(desired, seen) else {
+            return None;
+        };
+        Some(Self {
+            uid: seen.uid.to_owned(),
+            namespace: seen.namespace.to_owned(),
+            name: seen.name.to_owned(),
+            resource_version: seen.resource_version.to_owned(),
+            generation: seen.generation,
+            previous_replicas: seen.spec_replicas,
+            target_replicas: replicas,
+            max_replicas: desired.max_replicas,
+        })
+    }
+
+    /// Local revalidation only. A future writer must enforce preconditions
+    /// atomically on the server and serialize changes to desired policy.
+    pub fn still_current(&self, desired: &Desired<'_>, seen: &Observed<'_>) -> bool {
+        Self::plan(desired, seen).as_ref() == Some(self)
+    }
+}
+
+#[cfg(test)]
+mod intent_tests {
+    use super::*;
+
+    fn desired() -> Desired<'static> {
+        Desired { uid: "d", namespace: "n", name: "app", replicas: 3, max_replicas: 4 }
+    }
+
+    fn observed() -> Observed<'static> {
+        Observed { uid: "d", namespace: "n", name: "app", resource_version: "v1",
+            generation: 1, observed_generation: 1, spec_replicas: 2, actual_replicas: 2,
+            ready_replicas: 2, updated_replicas: 2, terminating: false }
+    }
+
+    #[test]
+    fn intent_rejects_changed_object_and_policy() {
+        let d = desired();
+        let mut s = observed();
+        let intent = GrowthIntent::plan(&d, &s).unwrap();
+        assert!(intent.still_current(&d, &s));
+        s.resource_version = "v2";
+        assert!(!intent.still_current(&d, &s));
+        s = observed();
+        s.generation = 2;
+        s.observed_generation = 2;
+        assert!(!intent.still_current(&d, &s));
+        s = observed();
+        let mut changed = desired();
+        changed.max_replicas = 3;
+        assert!(!intent.still_current(&changed, &s));
+        changed = desired();
+        changed.replicas = 4;
+        assert!(!intent.still_current(&changed, &s));
+    }
+
+    #[test]
+    fn intent_cannot_be_issued_for_shrink_or_unstable_observation() {
+        let mut d = desired();
+        let mut s = observed();
+        d.replicas = 1;
+        assert!(GrowthIntent::plan(&d, &s).is_none());
+        d = desired();
+        s.ready_replicas = 1;
+        assert!(GrowthIntent::plan(&d, &s).is_none());
+    }
+}
