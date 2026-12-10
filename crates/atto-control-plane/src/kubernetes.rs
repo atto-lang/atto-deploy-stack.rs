@@ -342,6 +342,13 @@ mod ownership_tests {
     }
 }
 
+/// Advance a trusted policy revision without wraparound. The caller must persist
+/// the new epoch atomically with policy changes before issuing intents. This
+/// helper alone does not provide durable allocation or distributed authority.
+pub fn next_policy_epoch(epoch: std::num::NonZeroU64) -> Option<std::num::NonZeroU64> {
+    std::num::NonZeroU64::new(epoch.get().checked_add(1)?)
+}
+
 /// Owned intent records the complete object identity and policy at planning time.
 /// It is deliberately not a request to the Kubernetes API.
 #[derive(Debug, PartialEq, Eq)]
@@ -354,10 +361,11 @@ pub struct GrowthIntent {
     previous_replicas: u32,
     target_replicas: u32,
     max_replicas: u32,
+    policy_epoch: std::num::NonZeroU64,
 }
 
 impl GrowthIntent {
-    pub fn plan(desired: &Desired<'_>, seen: &Observed<'_>) -> Option<Self> {
+    pub fn plan(desired: &Desired<'_>, seen: &Observed<'_>, policy_epoch: std::num::NonZeroU64) -> Option<Self> {
         let Decision::ScaleUp { replicas, .. } = reconcile(desired, seen) else {
             return None;
         };
@@ -370,19 +378,24 @@ impl GrowthIntent {
             previous_replicas: seen.spec_replicas,
             target_replicas: replicas,
             max_replicas: desired.max_replicas,
+            policy_epoch,
         })
     }
 
     /// Local revalidation only. A future writer must enforce preconditions
     /// atomically on the server and serialize changes to desired policy.
-    pub fn still_current(&self, desired: &Desired<'_>, seen: &Observed<'_>) -> bool {
-        Self::plan(desired, seen).as_ref() == Some(self)
+    pub fn still_current(&self, desired: &Desired<'_>, seen: &Observed<'_>, policy_epoch: std::num::NonZeroU64) -> bool {
+        Self::plan(desired, seen, policy_epoch).as_ref() == Some(self)
     }
 }
 
 #[cfg(test)]
 mod intent_tests {
     use super::*;
+
+    fn epoch(value: u64) -> std::num::NonZeroU64 {
+        std::num::NonZeroU64::new(value).unwrap()
+    }
 
     fn desired() -> Desired<'static> {
         Desired { uid: "d", namespace: "n", name: "app", replicas: 3, max_replicas: 4 }
@@ -398,21 +411,35 @@ mod intent_tests {
     fn intent_rejects_changed_object_and_policy() {
         let d = desired();
         let mut s = observed();
-        let intent = GrowthIntent::plan(&d, &s).unwrap();
-        assert!(intent.still_current(&d, &s));
+        let intent = GrowthIntent::plan(&d, &s, epoch(1)).unwrap();
+        assert!(intent.still_current(&d, &s, epoch(1)));
         s.resource_version = "v2";
-        assert!(!intent.still_current(&d, &s));
+        assert!(!intent.still_current(&d, &s, epoch(1)));
         s = observed();
         s.generation = 2;
         s.observed_generation = 2;
-        assert!(!intent.still_current(&d, &s));
+        assert!(!intent.still_current(&d, &s, epoch(1)));
         s = observed();
         let mut changed = desired();
         changed.max_replicas = 3;
-        assert!(!intent.still_current(&changed, &s));
+        assert!(!intent.still_current(&changed, &s, epoch(1)));
         changed = desired();
         changed.replicas = 4;
-        assert!(!intent.still_current(&changed, &s));
+        assert!(!intent.still_current(&changed, &s, epoch(1)));
+    }
+
+    #[test]
+    fn policy_aba_and_exhaustion() {
+        let d = desired();
+        let s = observed();
+        let intent = GrowthIntent::plan(&d, &s, epoch(1)).unwrap();
+        let mut intermediate = desired();
+        intermediate.replicas = 4;
+        assert!(!intent.still_current(&intermediate, &s, epoch(2)));
+        assert!(!intent.still_current(&d, &s, epoch(3)));
+        assert_eq!(next_policy_epoch(epoch(1)), Some(epoch(2)));
+        assert_eq!(next_policy_epoch(epoch(u64::MAX - 1)), Some(epoch(u64::MAX)));
+        assert_eq!(next_policy_epoch(epoch(u64::MAX)), None);
     }
 
     #[test]
@@ -420,9 +447,9 @@ mod intent_tests {
         let mut d = desired();
         let mut s = observed();
         d.replicas = 1;
-        assert!(GrowthIntent::plan(&d, &s).is_none());
+        assert!(GrowthIntent::plan(&d, &s, epoch(1)).is_none());
         d = desired();
         s.ready_replicas = 1;
-        assert!(GrowthIntent::plan(&d, &s).is_none());
+        assert!(GrowthIntent::plan(&d, &s, epoch(1)).is_none());
     }
 }
