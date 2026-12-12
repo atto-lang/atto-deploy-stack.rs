@@ -1,0 +1,28 @@
+name: Hot upgrade contract reference
+on:
+  pull_request:
+    paths:
+      - 'formal/upgrade_contract.mjs'
+      - 'formal/verify_upgrade.mjs'
+      - 'crates/atto-control-protocol/**'
+      - '.github/workflows/hot-upgrade-contract.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Execute exact upgrade reference
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          git hash-object formal/upgrade_contract.mjs formal/verify_upgrade.mjs
+          node formal/verify_upgrade.mjs
