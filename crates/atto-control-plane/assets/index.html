@@ -33,6 +33,24 @@
     </form>
     <p class="muted">The runtime supervisor validates the actor type, state model, capacity, and deployment policy before admission.</p>
   </section>
+  <section>
+    <h2>Preview actor upgrade</h2>
+    <form id="upgradePlanForm" class="toolbar">
+      <label>Plan request <input id="upgradePlanFile" type="file" accept=".json,application/json" required></label>
+      <button id="upgradePlanSubmit" type="submit">Preview</button>
+    </form>
+    <p id="upgradePlanStatus" role="status"></p>
+    <div id="upgradePlanResult" hidden>
+      <dl class="plan-summary">
+        <dt>Target actor</dt><dd id="upgradePlanTarget"></dd>
+        <dt>Current image</dt><dd id="upgradePlanCurrent"></dd>
+        <dt>Candidate image</dt><dd id="upgradePlanCandidate"></dd>
+        <dt>Restart strategy</dt><dd id="upgradePlanStrategy"></dd>
+      </dl>
+      <h3>Affected roots if the actor fails and Director restarts it</h3>
+      <ul id="upgradePlanScope"></ul>
+    </div>
+  </section>
   <div id="error" class="error" role="alert"></div>
   <div class="grid">
     <div class="card"><div class="muted">Processes</div><div class="value" id="processCount">—</div></div>

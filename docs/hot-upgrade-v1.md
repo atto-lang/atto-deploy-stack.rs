@@ -25,6 +25,8 @@ Run `atto-topology upgrade-plan-live INPUT.json` (or `atto deploy plan --live IN
 
 `POST /api/v2/upgrade-plans` computes an advisory using a bounded runtime GET. Repeated reads produce no operation IDs or ledger writes. A stale actor or boot requires fresh inspection. An unsupported runtime returns an explicit error.
 
+The console's **Preview actor upgrade** form accepts the same JSON file as the live CLI. It shows the runtime's current image, the candidate image and the affected actor or supervisor roots without exposing upgrade mutations.
+
 ## Runtime-owned phases
 
 prepared -> draining -> drained -> staged -> fenced -> committed. Freeze new admission, await actual physical retirement, verify checkpoint/migration and image, advance all participating durable destination fences, then publish runtime routing and active code revision with durable receipt. Preserve queued messages; never duplicate admission or silently discard pending effects. Admission is not convergence. A pre-fence abort is possible only with authenticated proof of nonpublication AND restoration of old authority. After fence or uncertain outcome, reconcile durable state; no automatic retry or rollback. If a fence cannot be established, remain closed. Retain old code until the last pin is physically retired; enforce bounded retired-image memory. V1 requires all affected frames to drain; nonblocking pinned-old-frame swaps are future separately qualified capability.

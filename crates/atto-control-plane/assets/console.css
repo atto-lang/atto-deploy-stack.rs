@@ -23,3 +23,7 @@
 
 .token-input { width: calc(100% - 26px); }
 .dialog-actions { justify-content: flex-end; margin-top: 16px; }
+.plan-summary { display:grid; grid-template-columns:max-content minmax(0, 1fr); gap:8px 16px; }
+.plan-summary dt { color:#9eabc4; }
+.plan-summary dd { margin:0; overflow-wrap:anywhere; }
+@media(max-width:620px) { .plan-summary { grid-template-columns:1fr; gap:4px; } .plan-summary dd { margin-bottom:8px; } }
