@@ -1,15 +1,22 @@
 //! Proposed upgrade contract v1. Validation is structural, never permission
 //! to load code or change live state. No runtime route is enabled by this module.
-use super::{validate_api_version, validate_idempotency_key, validate_process_generation,
-    validate_resource_name, ProcessId, ProcessGeneration};
+use super::{
+    ProcessGeneration, ProcessId, validate_api_version, validate_idempotency_key,
+    validate_process_generation, validate_resource_name,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const UPGRADE_CONTRACT_VERSION: u16 = 1;
 
+pub mod plan;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum UpgradeMode { HotSwap, HotUpgrade }
+pub enum UpgradeMode {
+    HotSwap,
+    HotUpgrade,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -40,12 +47,21 @@ pub struct UpgradeRequest {
 }
 
 fn digest(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && s.bytes().any(|b| b != b'0')
 }
 fn valid_image(i: &ImageIdentity) -> bool {
-    [&i.artifact_sha256,&i.state_schema_sha256,&i.message_abi_sha256,
-     &i.control_abi_sha256,&i.capability_sha256].into_iter().all(|s| digest(s))
+    [
+        &i.artifact_sha256,
+        &i.state_schema_sha256,
+        &i.message_abi_sha256,
+        &i.control_abi_sha256,
+        &i.capability_sha256,
+    ]
+    .into_iter()
+    .all(|s| digest(s))
 }
 
 impl UpgradeRequest {
@@ -54,32 +70,53 @@ impl UpgradeRequest {
     /// Rollback is a fresh forward transition using the current authority.
     pub fn validate(&self) -> Result<(), &'static str> {
         if validate_api_version(self.api_version).is_err()
-            || self.upgrade_contract_version != UPGRADE_CONTRACT_VERSION {
+            || self.upgrade_contract_version != UPGRADE_CONTRACT_VERSION
+        {
             return Err("unsupported upgrade protocol");
         }
-        if self.process_id.0.is_nil() || validate_process_generation(self.expected_process_generation).is_err()
+        if self.process_id.0.is_nil()
+            || validate_process_generation(self.expected_process_generation).is_err()
             || validate_idempotency_key(self.idempotency_key).is_err()
-            || validate_resource_name(&self.group).is_err() {
+            || validate_resource_name(&self.group).is_err()
+        {
             return Err("invalid upgrade identity");
         }
         // Use signed-64 interop bounds shared with JVM host authorities.
-        if [self.expected_group_generation,self.expected_code_revision,self.expected_epoch]
-            .into_iter().any(|n| n == 0 || n >= i64::MAX as u64) {
+        if [
+            self.expected_group_generation,
+            self.expected_code_revision,
+            self.expected_epoch,
+        ]
+        .into_iter()
+        .any(|n| n == 0 || n >= i64::MAX as u64)
+        {
             return Err("invalid or exhausted generation");
         }
-        if !valid_image(&self.current) || !valid_image(&self.target)
-            || self.current.artifact_sha256 == self.target.artifact_sha256 {
+        if !valid_image(&self.current)
+            || !valid_image(&self.target)
+            || self.current.artifact_sha256 == self.target.artifact_sha256
+        {
             return Err("invalid or unchanged image");
         }
-        if self.current.message_abi_sha256 != self.target.message_abi_sha256
-            || self.current.control_abi_sha256 != self.target.control_abi_sha256
-            || self.current.capability_sha256 != self.target.capability_sha256 {
-            return Err("incompatible ABI or capabilities");
+        if self.current.message_abi_sha256 != self.target.message_abi_sha256 {
+            return Err("incompatible actor DATA ABI");
+        }
+        if self.current.control_abi_sha256 != self.target.control_abi_sha256 {
+            return Err("incompatible parent-child CONTROL ABI");
+        }
+        if self.current.capability_sha256 != self.target.capability_sha256 {
+            return Err("incompatible capabilities");
         }
         match self.mode {
-            UpgradeMode::HotSwap if self.current.state_schema_sha256 == self.target.state_schema_sha256
-                && self.migration_sha256.is_none() => Ok(()),
-            UpgradeMode::HotUpgrade if self.migration_sha256.as_deref().is_some_and(digest) => Ok(()),
+            UpgradeMode::HotSwap
+                if self.current.state_schema_sha256 == self.target.state_schema_sha256
+                    && self.migration_sha256.is_none() =>
+            {
+                Ok(())
+            }
+            UpgradeMode::HotUpgrade if self.migration_sha256.as_deref().is_some_and(digest) => {
+                Ok(())
+            }
             _ => Err("incompatible schema or missing migration"),
         }
     }
@@ -89,42 +126,56 @@ mod tests {
     use super::*;
     use crate::API_VERSION;
     fn image(c: char) -> ImageIdentity {
-        ImageIdentity { artifact_sha256: c.to_string().repeat(64),
-            state_schema_sha256: "2".repeat(64), message_abi_sha256: "3".repeat(64),
-            control_abi_sha256: "4".repeat(64), capability_sha256: "5".repeat(64) }
+        ImageIdentity {
+            artifact_sha256: c.to_string().repeat(64),
+            state_schema_sha256: "2".repeat(64),
+            message_abi_sha256: "3".repeat(64),
+            control_abi_sha256: "4".repeat(64),
+            capability_sha256: "5".repeat(64),
+        }
     }
     fn request() -> UpgradeRequest {
-        UpgradeRequest { api_version: API_VERSION, upgrade_contract_version: 1,
-            process_id: ProcessId(Uuid::new_v4()), expected_process_generation: Uuid::new_v4(),
-            group:"payments".into(), expected_group_generation:1, expected_code_revision:1,
-            expected_epoch:1, idempotency_key:Uuid::new_v4(), mode:UpgradeMode::HotSwap,
-            current:image('a'),target:image('b'),migration_sha256:None }
+        UpgradeRequest {
+            api_version: API_VERSION,
+            upgrade_contract_version: 1,
+            process_id: ProcessId(Uuid::new_v4()),
+            expected_process_generation: Uuid::new_v4(),
+            group: "payments".into(),
+            expected_group_generation: 1,
+            expected_code_revision: 1,
+            expected_epoch: 1,
+            idempotency_key: Uuid::new_v4(),
+            mode: UpgradeMode::HotSwap,
+            current: image('a'),
+            target: image('b'),
+            migration_sha256: None,
+        }
     }
     #[test]
     fn validates_swap_and_migration_profiles() {
-        let mut r=request();
+        let mut r = request();
         assert!(r.validate().is_ok());
-        let wire=serde_json::to_string(&r).unwrap();
-        assert_eq!(serde_json::from_str::<UpgradeRequest>(&wire).unwrap(),r);
-        r.target.state_schema_sha256="6".repeat(64);
+        let wire = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<UpgradeRequest>(&wire).unwrap(), r);
+        r.target.state_schema_sha256 = "6".repeat(64);
         assert!(r.validate().is_err());
-        r.mode=UpgradeMode::HotUpgrade;
+        r.mode = UpgradeMode::HotUpgrade;
         assert!(r.validate().is_err());
-        r.migration_sha256=Some("7".repeat(64));
+        r.migration_sha256 = Some("7".repeat(64));
         assert!(r.validate().is_ok());
-        r.target.capability_sha256="8".repeat(64);
+        r.target.capability_sha256 = "8".repeat(64);
         assert!(r.validate().is_err());
     }
     #[test]
     fn stale_and_exhausted_identity_shapes_fail() {
-        let mut r=request();
-        r.expected_epoch=i64::MAX as u64;
+        let mut r = request();
+        r.expected_epoch = i64::MAX as u64;
         assert!(r.validate().is_err());
-        r.expected_epoch=1;
-        r.expected_process_generation=Uuid::nil();
+        r.expected_epoch = 1;
+        r.expected_process_generation = Uuid::nil();
         assert!(r.validate().is_err());
-        r.expected_process_generation=Uuid::new_v4();
-        r.target=r.current.clone();
+        r.expected_process_generation = Uuid::new_v4();
+        r.target = r.current.clone();
         assert!(r.validate().is_err());
     }
 }

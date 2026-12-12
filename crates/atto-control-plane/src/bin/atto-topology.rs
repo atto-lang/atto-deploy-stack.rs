@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use atto_control_protocol::upgrade::plan::UpgradePlanInput;
 use atto_control_protocol::{GroupStateModel, validate_resource_name};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -159,6 +160,11 @@ mod live;
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [cmd, path] if cmd == "upgrade-plan" => {
+            let input: UpgradePlanInput = serde_json::from_slice(&read_bounded(Path::new(path))?)
+                .context("invalid upgrade plan JSON")?;
+            println!("{}", serde_json::to_string_pretty(&input.plan()?)?);
+        }
         [cmd, path] if cmd == "validate" || cmd == "plan" => {
             let manifest: Manifest = serde_json::from_slice(&read_bounded(Path::new(path))?)
                 .context("invalid manifest JSON")?;

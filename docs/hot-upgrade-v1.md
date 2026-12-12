@@ -1,6 +1,6 @@
 # Live actor code replacement — proposed upgrade contract v1
 
-Status: typed request and executable host reference; no live endpoint or CLI mutation is enabled.
+Status: typed request, offline CLI preflight, and executable host reference. Runtime-backed upgrade mutations require a qualified runtime adapter.
 
 ## Distinct modes
 
@@ -11,7 +11,13 @@ Status: typed request and executable host reference; no live endpoint or CLI mut
 
 ## Proposed integration
 
-The future authenticated control-plane endpoint POST /api/v2/processes/{process}/groups/{group}/upgrades forwards a validated request to the matching runtime supervisor. Proposed CLI: atto-topology upgrade-plan, upgrade, upgrade-status, upgrade-abort; none are implemented by this PR. Expose separate capability discovery before allowing mutations. Bind process ID/boot, group and generation, code revision, epoch, immutable current/target image identities and idempotency key. Persist the complete canonical command and intent before dispatch; same-key same-command retries reconcile one operation, changed content conflicts. Artifact and migration digests are identifiers, not signatures; trusted runtime verifies provenance and compatibility independently.
+The future authenticated control-plane endpoint POST /api/v2/processes/{process}/groups/{group}/upgrades forwards a validated request to the matching runtime supervisor. Expose separate capability discovery before allowing mutations. Bind process ID/boot, group and generation, code revision, epoch, immutable current/target image identities and idempotency key. Persist the complete canonical command and intent before dispatch; same-key same-command retries reconcile one operation, changed content conflicts. Artifact and migration digests are identifiers, not signatures; trusted runtime verifies provenance and compatibility independently.
+
+### Supervisor preflight
+
+Run `atto-topology upgrade-plan INPUT.json` to get a JSON advisory from a supplied snapshot. The input contains the typed upgrade `request`, a `target_child` actor reference, and a `snapshot`. The snapshot records `process_id`, `process_generation`, `group`, `group_generation`, `code_revision`, `epoch`, the `current` image identity, the parent `supervisor` reference, its `supervision_epoch`, its `restart_strategy`, and up to 256 direct `children` in registration order. Each child entry contains a `child` actor reference and a `kind` of `actor` or `supervisor`. Every reference carries an ID and incarnation generation.
+
+The plan binds the request to the supplied process boot, group revision, deployed image and exact target incarnation. Its `restart_scope` lists direct-child roots that would be affected **if Director decides to restart after a terminal failure**. A supervisor root represents its entire subtree. The planned actor upgrade itself requests no restart. Replacing a supervisor requires a subtree handoff and is rejected by this preflight. The command performs no network requests. Before executing a plan, Director must independently authenticate live inventory and recheck both the deployment and supervision epochs.
 
 ## Runtime-owned phases
 

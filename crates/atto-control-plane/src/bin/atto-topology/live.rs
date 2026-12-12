@@ -173,7 +173,7 @@ fn parse(args: &[OsString]) -> Result<Command> {
             Ok(Command::Restart(id(process)?, request))
         }
         _ => bail!(
-            "usage: atto-topology validate|plan MANIFEST | inspect PROCESS | operation OPERATION | operation-key KEY | deploy PROCESS REQUEST | scale PROCESS GROUP REQUEST | restart PROCESS REQUEST"
+            "usage: atto-topology validate|plan MANIFEST | upgrade-plan INPUT | inspect PROCESS | operation OPERATION | operation-key KEY | deploy PROCESS REQUEST | scale PROCESS GROUP REQUEST | restart PROCESS REQUEST"
         ),
     }
 }
