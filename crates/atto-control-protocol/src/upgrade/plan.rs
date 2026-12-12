@@ -40,6 +40,8 @@ pub struct SupervisorSnapshot {
     pub group_generation: u64,
     pub code_revision: u64,
     pub epoch: u64,
+    /// The observed incarnation to which `current` belongs.
+    pub current_child: ActorRef,
     pub current: ImageIdentity,
     pub supervisor: ActorRef,
     pub supervision_epoch: u64,
@@ -90,6 +92,8 @@ pub enum PlanError {
     InvalidChild,
     #[error("target incarnation is absent from the supervisor snapshot")]
     MissingTarget,
+    #[error("snapshot's current image belongs to a different child incarnation")]
+    ImageChildMismatch,
     #[error("supervisor replacement requires a subtree handoff")]
     SupervisorTarget,
 }
@@ -136,6 +140,9 @@ impl UpgradePlanInput {
             .iter()
             .position(|entry| entry.child == *target_child)
             .ok_or(PlanError::MissingTarget)?;
+        if snapshot.current_child != *target_child {
+            return Err(PlanError::ImageChildMismatch);
+        }
         if snapshot.children[index].kind == ChildKind::Supervisor {
             return Err(PlanError::SupervisorTarget);
         }

@@ -30,7 +30,8 @@ fn input() -> Value {
         },
         "snapshot": {
             "process_id": process_id, "process_generation": boot, "group": "payments",
-            "group_generation": 7, "code_revision": 12, "epoch": 8, "current": current,
+            "group_generation": 7, "code_revision": 12, "epoch": 8,
+            "current_child": reference(23), "current": current,
             "supervisor": reference(4), "supervision_epoch": 9, "restart_strategy": "rest_for_one",
             "children": [
                 {"child": reference(41), "kind": "actor"},
@@ -104,6 +105,13 @@ fn cli_rejects_stale_process_image_or_actor_incarnation() {
     let mut value = input();
     value["target_child"]["generation"] = json!(2);
     rejected(&value, "target incarnation is absent");
+
+    let mut value = input();
+    value["snapshot"]["current_child"] = reference(41);
+    rejected(
+        &value,
+        "current image belongs to a different child incarnation",
+    );
 }
 
 #[test]
@@ -114,6 +122,7 @@ fn cli_refuses_ambiguous_children_supervisor_swaps_and_incompatible_control() {
 
     let mut value = input();
     value["target_child"] = reference(15);
+    value["snapshot"]["current_child"] = reference(15);
     rejected(&value, "supervisor replacement requires a subtree handoff");
 
     let mut value = input();
