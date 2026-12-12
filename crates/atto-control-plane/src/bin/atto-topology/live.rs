@@ -3,9 +3,10 @@ use super::read_bounded;
 use anyhow::{Context, Result, bail, ensure};
 use atto_control_protocol::{
     API_VERSION, DeployRequest, GroupStateModel, OperationAccepted, ProcessSnapshot,
-    RestartActorRequest, ScaleGroupRequest, validate_api_version, validate_idempotency_key,
-    validate_memory_limit, validate_process_generation, validate_replica_count,
-    validate_resource_name,
+    RestartActorRequest, RuntimeError, ScaleGroupRequest,
+    upgrade::plan::{LiveUpgradePlanRequest, MAX_INVENTORY_BYTES, PlanSource, UpgradePlan},
+    validate_api_version, validate_idempotency_key, validate_memory_limit,
+    validate_process_generation, validate_replica_count, validate_resource_name,
 };
 use reqwest::{Client, Method, Response};
 use serde::{Serialize, de::DeserializeOwned};
@@ -116,24 +117,23 @@ fn restart_valid(request: &RestartActorRequest) -> Result<()> {
     Ok(())
 }
 
-async fn body(mut response: Response) -> Result<Vec<u8>> {
+async fn body(response: Response) -> Result<Vec<u8>> {
     ensure!(
         response.status().is_success(),
         "control API HTTP {}; for mutations reconcile or retry the original request/key, never generate a replacement key blindly",
         response.status()
     );
+    bounded_body(response, MAX_RESPONSE).await
+}
+
+async fn bounded_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
     ensure!(
-        response
-            .content_length()
-            .is_none_or(|n| n <= MAX_RESPONSE as u64),
+        response.content_length().is_none_or(|n| n <= limit as u64),
         "response exceeds limit"
     );
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            chunk.len() <= MAX_RESPONSE - data.len(),
-            "response exceeds limit"
-        );
+        ensure!(chunk.len() <= limit - data.len(), "response exceeds limit");
         data.extend_from_slice(&chunk);
     }
     Ok(data)
@@ -173,13 +173,12 @@ fn parse(args: &[OsString]) -> Result<Command> {
             Ok(Command::Restart(id(process)?, request))
         }
         _ => bail!(
-            "usage: atto-topology validate|plan MANIFEST | upgrade-plan INPUT | inspect PROCESS | operation OPERATION | operation-key KEY | deploy PROCESS REQUEST | scale PROCESS GROUP REQUEST | restart PROCESS REQUEST"
+            "usage: atto-topology validate|plan MANIFEST | upgrade-plan INPUT | upgrade-plan-live INPUT | inspect PROCESS | operation OPERATION | operation-key KEY | deploy PROCESS REQUEST | scale PROCESS GROUP REQUEST | restart PROCESS REQUEST"
         ),
     }
 }
 
-pub async fn run(args: &[OsString]) -> Result<()> {
-    let command = parse(args)?;
+fn control_client() -> Result<(Client, Url, String)> {
     let origin =
         endpoint(&std::env::var("ATTO_CONTROL_URL").context("ATTO_CONTROL_URL required")?)?;
     let token = std::env::var("ATTO_CONTROL_TOKEN").context("ATTO_CONTROL_TOKEN required")?;
@@ -192,6 +191,57 @@ pub async fn run(args: &[OsString]) -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()?;
+    Ok((client, origin, token))
+}
+
+pub async fn upgrade_plan(path: &Path) -> Result<()> {
+    let request: LiveUpgradePlanRequest =
+        serde_json::from_slice(&read_bounded(path)?).context("invalid live upgrade plan JSON")?;
+    request.validate()?;
+    let (client, origin, token) = control_client()?;
+    let response = client
+        .post(origin.join("api/v2/upgrade-plans")?)
+        .bearer_auth(token)
+        .json(&request)
+        .send()
+        .await
+        .context("request live upgrade plan")?;
+    let status = response.status();
+    let data = bounded_body(response, MAX_INVENTORY_BYTES).await?;
+    if !status.is_success() {
+        #[derive(serde::Deserialize)]
+        struct ErrorBody {
+            error: RuntimeError,
+        }
+        if let Ok(error) = serde_json::from_slice::<ErrorBody>(&data) {
+            bail!(
+                "control API HTTP {status}: {}: {}",
+                error.error.code,
+                error.error.message
+            );
+        }
+        bail!("control API HTTP {status} while planning");
+    }
+    let plan: UpgradePlan =
+        serde_json::from_slice(&data).context("invalid live upgrade plan response")?;
+    ensure!(
+        plan.status == PlanSource::AdvisoryFromLiveInventory
+            && plan.process_id == request.process_id
+            && plan.process_generation == request.expected_process_generation
+            && plan.group == request.group
+            && plan.target_child == request.target_child
+            && plan.mode == request.mode
+            && plan.target_artifact_sha256 == request.target.artifact_sha256
+            && plan.migration_sha256 == request.migration_sha256,
+        "live upgrade plan does not match the requested target or candidate"
+    );
+    println!("{}", serde_json::to_string_pretty(&plan)?);
+    Ok(())
+}
+
+pub async fn run(args: &[OsString]) -> Result<()> {
+    let command = parse(args)?;
+    let (client, origin, token) = control_client()?;
     let (path, payload) = match &command {
         Command::Inspect(process) => (format!("api/v2/processes/{process}/snapshot"), None),
         Command::Operation(operation) => (format!("api/v2/operations/{operation}"), None),

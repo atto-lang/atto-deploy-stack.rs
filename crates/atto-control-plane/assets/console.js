@@ -134,10 +134,66 @@
   $("tokenForm").addEventListener("submit", event => {
     event.preventDefault();
     sessionStorage.setItem(tokenKey, $("token").value);
+    $("upgradePlanResult").hidden = true;
+    $("upgradePlanStatus").textContent = "";
     $("tokenDialog").close();
     refresh();
   });
   $("refresh").addEventListener("click", refresh);
+  $("upgradePlanForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    const input = $("upgradePlanFile");
+    const file = input.files[0];
+    const status = $("upgradePlanStatus");
+    const result = $("upgradePlanResult");
+    result.hidden = true;
+    status.className = "";
+    if (!file || file.size > 64 * 1024) {
+      status.textContent = "Select a plan request JSON file up to 64 KiB.";
+      status.className = "error";
+      return;
+    }
+    const submittedToken = token();
+    if (!submittedToken) {
+      status.textContent = "Connect to the control plane to preview an upgrade.";
+      status.className = "error";
+      return;
+    }
+    $("upgradePlanSubmit").disabled = true;
+    input.disabled = true;
+    status.textContent = "Reading live supervisor inventory…";
+    try {
+      // Forward the original JSON so generation numbers never round-trip through JavaScript.
+      const payload = await file.text();
+      if (token() !== submittedToken) throw new Error("Connection changed. Preview the plan again.");
+      const plan = await request("/upgrade-plans", { method:"POST", body:payload });
+      if (token() !== submittedToken) throw new Error("Connection changed. Preview the plan again.");
+      if (plan.status !== "advisory_from_live_inventory" || !Array.isArray(plan.restart_scope)) {
+        throw new Error("The control plane returned an invalid live plan.");
+      }
+      $("upgradePlanTarget").textContent = plan.target_child.id;
+      $("upgradePlanCurrent").textContent = plan.current_artifact_sha256;
+      $("upgradePlanCandidate").textContent = plan.target_artifact_sha256;
+      $("upgradePlanStrategy").textContent = plan.restart_strategy.replaceAll("_", "-");
+      $("upgradePlanScope").replaceChildren(...plan.restart_scope.map(root => {
+        const item = document.createElement("li");
+        item.textContent = root.child.id + (root.kind === "supervisor" ? " (supervisor subtree)" : " (actor)");
+        return item;
+      }));
+      result.hidden = false;
+      status.textContent = "Live preview ready.";
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = "error";
+    } finally {
+      input.disabled = false;
+      $("upgradePlanSubmit").disabled = false;
+    }
+  });
+  $("upgradePlanFile").addEventListener("change", () => {
+    $("upgradePlanResult").hidden = true;
+    $("upgradePlanStatus").textContent = "";
+  });
   $("deployForm").addEventListener("submit", async event => {
     event.preventDefault();
     const processId = $("deployProcess").value;

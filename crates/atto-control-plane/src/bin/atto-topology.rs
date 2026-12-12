@@ -165,6 +165,7 @@ async fn main() -> Result<()> {
                 .context("invalid upgrade plan JSON")?;
             println!("{}", serde_json::to_string_pretty(&input.plan()?)?);
         }
+        [cmd, path] if cmd == "upgrade-plan-live" => live::upgrade_plan(Path::new(path)).await?,
         [cmd, path] if cmd == "validate" || cmd == "plan" => {
             let manifest: Manifest = serde_json::from_slice(&read_bounded(Path::new(path))?)
                 .context("invalid manifest JSON")?;
