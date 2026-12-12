@@ -156,10 +156,19 @@ struct Plan<'a> {
 #[path = "atto-topology/live.rs"]
 mod live;
 
+#[path = "atto-topology/composition.rs"]
+mod composition;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [cmd, path] if cmd == "composition-status" => {
+            println!("{}", composition::status(&read_bounded(Path::new(path))?)?);
+        }
+        [cmd, path] if cmd == "composition-plan" => {
+            println!("{}", composition::plan(&read_bounded(Path::new(path))?)?);
+        }
         [cmd, path] if cmd == "upgrade-plan" => {
             let input: UpgradePlanInput = serde_json::from_slice(&read_bounded(Path::new(path))?)
                 .context("invalid upgrade plan JSON")?;
