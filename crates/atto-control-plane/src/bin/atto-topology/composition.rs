@@ -240,7 +240,11 @@ impl PlanInput {
             blockers.push("proposed_incompatible".into());
         }
         if s.staged { blockers.push("staged_transaction".into()); }
-        let drain_required: Vec<_> = s.retained.into_iter().filter(|r| r.composition != proposed.id).collect();
+        // Descriptor identity can recur after rollback. Activation epochs cannot.
+        // A replacement retires the current activation as well as older ones.
+        let drain_required: Vec<_> = s.retained.into_iter()
+            .filter(|r| changes > 0 || r.epoch != s.epoch)
+            .collect();
         let status = if !blockers.is_empty() { "blocked" } else if changes > 0 { "replacements_required" }
             else if !drain_required.is_empty() { "drain_required" } else { "descriptor_converged" };
         Ok(Plan { status, physical_convergence: "not_verified", observed_boot: s.boot, observed_epoch: s.epoch,
@@ -298,6 +302,28 @@ mod tests {
     fn stale_snapshot_and_retained_validation() {
         let mut p = input(); p.snapshot.active.id = "f".repeat(64); assert!(p.plan().is_err());
         let mut p = input(); p.snapshot.retained.push(Retained { epoch: p.snapshot.epoch.clone(), composition: "f".repeat(64), pins: 1 }); assert!(p.plan().is_err());
+    }
+    #[test]
+    fn rollback_same_descriptor_still_requires_old_epoch_drain() {
+        let mut p = input();
+        p.target = p.snapshot.active.components.clone();
+        let composition = p.snapshot.active.id.clone();
+        p.snapshot.retained.push(Retained { epoch: "9007199254740992".into(), composition: composition.clone(), pins: 1 });
+        p.snapshot.retained.push(Retained { epoch: p.snapshot.epoch.clone(), composition, pins: 2 });
+        let x = p.plan().unwrap();
+        assert_eq!(x.status, "drain_required");
+        assert_eq!(x.drain_required.len(), 1);
+        assert_eq!(x.drain_required[0].epoch, "9007199254740992");
+    }
+    #[test]
+    fn replacement_drains_current_activation_and_older_equal_descriptor() {
+        let mut p = input();
+        let desired = Descriptor::new(p.target.clone()).unwrap();
+        p.snapshot.retained.push(Retained { epoch: "9007199254740992".into(), composition: desired.id, pins: 1 });
+        p.snapshot.retained.push(Retained { epoch: p.snapshot.epoch.clone(), composition: p.snapshot.active.id.clone(), pins: 2 });
+        let x = p.plan().unwrap();
+        assert_eq!(x.status, "replacements_required");
+        assert_eq!(x.drain_required.len(), 2);
     }
     #[test]
     fn proposed_floor_blocks() {
