@@ -1,5 +1,5 @@
-//! Proposed upgrade contract v1. Validation is structural, never permission
-//! to load code or change live state. No runtime route is enabled by this module.
+//! Proposed upgrade contract v1. Validation is structural and cannot grant
+//! permission to load code or change live state.
 use super::{
     ProcessGeneration, ProcessId, validate_api_version, validate_idempotency_key,
     validate_process_generation, validate_resource_name,
@@ -88,37 +88,53 @@ impl UpgradeRequest {
             self.expected_epoch,
         ]
         .into_iter()
-        .any(|n| n == 0 || n >= i64::MAX as u64)
+        .any(|n| !valid_generation(n))
         {
             return Err("invalid or exhausted generation");
         }
-        if !valid_image(&self.current)
-            || !valid_image(&self.target)
-            || self.current.artifact_sha256 == self.target.artifact_sha256
+        validate_upgrade_images(
+            self.mode,
+            &self.current,
+            &self.target,
+            self.migration_sha256.as_deref(),
+        )
+    }
+}
+
+fn valid_generation(generation: u64) -> bool {
+    (1..i64::MAX as u64).contains(&generation)
+}
+
+fn validate_upgrade_images(
+    mode: UpgradeMode,
+    current: &ImageIdentity,
+    target: &ImageIdentity,
+    migration_sha256: Option<&str>,
+) -> Result<(), &'static str> {
+    if !valid_image(current)
+        || !valid_image(target)
+        || current.artifact_sha256 == target.artifact_sha256
+    {
+        return Err("invalid or unchanged image");
+    }
+    if current.message_abi_sha256 != target.message_abi_sha256 {
+        return Err("incompatible actor DATA ABI");
+    }
+    if current.control_abi_sha256 != target.control_abi_sha256 {
+        return Err("incompatible parent-child CONTROL ABI");
+    }
+    if current.capability_sha256 != target.capability_sha256 {
+        return Err("incompatible capabilities");
+    }
+    match mode {
+        UpgradeMode::HotSwap
+            if current.state_schema_sha256 == target.state_schema_sha256
+                && migration_sha256.is_none() =>
         {
-            return Err("invalid or unchanged image");
+            Ok(())
         }
-        if self.current.message_abi_sha256 != self.target.message_abi_sha256 {
-            return Err("incompatible actor DATA ABI");
-        }
-        if self.current.control_abi_sha256 != self.target.control_abi_sha256 {
-            return Err("incompatible parent-child CONTROL ABI");
-        }
-        if self.current.capability_sha256 != self.target.capability_sha256 {
-            return Err("incompatible capabilities");
-        }
-        match self.mode {
-            UpgradeMode::HotSwap
-                if self.current.state_schema_sha256 == self.target.state_schema_sha256
-                    && self.migration_sha256.is_none() =>
-            {
-                Ok(())
-            }
-            UpgradeMode::HotUpgrade if self.migration_sha256.as_deref().is_some_and(digest) => {
-                Ok(())
-            }
-            _ => Err("incompatible schema or missing migration"),
-        }
+        UpgradeMode::HotUpgrade if migration_sha256.is_some_and(digest) => Ok(()),
+        _ => Err("incompatible schema or missing migration"),
     }
 }
 #[cfg(test)]

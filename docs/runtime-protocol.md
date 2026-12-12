@@ -6,11 +6,16 @@ The process-local runtime adapter exposes the following authenticated routes ben
 |---|---|---|
 | GET | `/snapshot` | Bounded process and actor-group summary (no full actor dump) |
 | GET | `/actors?process_generation={uuid}&limit=100&sort=retained_bytes&cursor=…` | Cursor-paginated actor inspection bound to one process incarnation |
+| GET | `/groups/{group}/supervisor-snapshot?process_generation={uuid}&actor_id={uuid}&actor_generation={generation}` | Optional read-only inventory for the exact target actor |
 | POST | `/groups/{group}/scale` | Set supervisor-managed desired replicas |
 | POST | `/deployments` | Submit a deployment request to the runtime supervisor |
 | POST | `/actors/{actor_id}/restart` | Request restart of an exact actor generation |
 
 All requests/responses carry or imply API version 2. Unknown versions must be rejected. Mutations carry a UUID idempotency key; duplicate requests must return the original operation result rather than execute twice. Scale requests must include both the observed group generation and the observed process generation as required optimistic-concurrency preconditions.
+
+### Supervisor inventory
+
+Capture the target image, deployment epochs, parent identity, restart policy and complete direct-child registration order under one lifecycle read. Return the `SupervisorInventory` envelope with `api_version: 2` and a `snapshot` as defined in the [upgrade contract](hot-upgrade-v1.md). Limit the snapshot to 256 children and the wire response to 64 KiB. Return `409 stale_process_generation` for a different boot, `409 stale_actor_generation` for a replaced incarnation, and `404 unknown_supervised_child` when the target is absent from the group. The control plane reports unsupported inventory when a legacy adapter has no route. Backends can mount the Rust process-local adapter with their own `SupervisorInventorySource` or implement the same wire contract directly.
 
 ## Process incarnation and stale-command rejection
 

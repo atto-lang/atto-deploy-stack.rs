@@ -3,6 +3,7 @@ use std::{collections::HashSet, fmt::Write as _};
 use atto_control_protocol::{
     API_VERSION, ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessGeneration,
     ProcessId, ProcessSnapshot, RestartActorRequest, RuntimeError, ScaleGroupRequest,
+    upgrade::plan::{LiveUpgradePlanRequest, SupervisorInventory, SupervisorQuery, UpgradePlan},
     validate_api_version, validate_idempotency_key, validate_memory_limit,
     validate_process_generation, validate_replica_count, validate_resource_name,
 };
@@ -71,7 +72,7 @@ fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", message, false)
 }
 
-async fn harden_api_response(mut response: Response) -> Response {
+pub(crate) async fn harden_api_response(mut response: Response) -> Response {
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -381,6 +382,71 @@ async fn process_snapshot(
         )
     })?;
     Ok(Json(snapshot))
+}
+
+async fn read_supervisor_inventory(
+    state: &AppState,
+    process_id: Uuid,
+    group: &str,
+    query: &SupervisorQuery,
+) -> Result<SupervisorInventory, ApiError> {
+    validate_resource_name(group).map_err(|e| bad_request(e.to_string()))?;
+    if process_id.is_nil() {
+        return Err(bad_request("process ID must not be nil"));
+    }
+    query.validate().map_err(|e| bad_request(e.to_string()))?;
+    let process = target(state, process_id).await?;
+    let inventory = state
+        .runtime
+        .supervisor_inventory(&process, group, query)
+        .await
+        .map_err(runtime_failure)?;
+    inventory
+        .validate(&process.process_id, group, query)
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "invalid_runtime_supervisor_inventory",
+                error.to_string(),
+                false,
+            )
+        })?;
+    Ok(inventory)
+}
+
+async fn supervisor_inventory(
+    State(state): State<AppState>,
+    Path((process_id, group)): Path<(Uuid, String)>,
+    Query(query): Query<SupervisorQuery>,
+) -> Result<Json<SupervisorInventory>, ApiError> {
+    Ok(Json(
+        read_supervisor_inventory(&state, process_id, &group, &query).await?,
+    ))
+}
+
+// POST keeps the candidate descriptor in the request body. Planning only reads
+// inventory and computes an advisory response, with no operation or audit intent.
+async fn live_upgrade_plan(
+    State(state): State<AppState>,
+    Json(request): Json<LiveUpgradePlanRequest>,
+) -> Result<Json<UpgradePlan>, ApiError> {
+    request.validate().map_err(|e| bad_request(e.to_string()))?;
+    let inventory = read_supervisor_inventory(
+        &state,
+        request.process_id.0,
+        &request.group,
+        &request.query(),
+    )
+    .await?;
+    let plan = request.plan(&inventory).map_err(|error| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "upgrade_plan_rejected",
+            error.to_string(),
+            false,
+        )
+    })?;
+    Ok(Json(plan))
 }
 
 #[derive(Deserialize)]
@@ -801,6 +867,11 @@ pub fn router(state: AppState, token: std::sync::Arc<str>) -> Router {
         .route("/processes", get(list_processes))
         .route("/processes/{process_id}/snapshot", get(process_snapshot))
         .route("/processes/{process_id}/actors", get(process_actors))
+        .route(
+            "/processes/{process_id}/groups/{group}/supervisor-snapshot",
+            get(supervisor_inventory),
+        )
+        .route("/upgrade-plans", post(live_upgrade_plan))
         .route(
             "/processes/{process_id}/groups/{group}/scale",
             post(scale_group),

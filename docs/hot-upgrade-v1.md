@@ -1,6 +1,6 @@
 # Live actor code replacement — proposed upgrade contract v1
 
-Status: typed request, offline CLI preflight, and executable host reference. Runtime-backed upgrade mutations require a qualified runtime adapter.
+Status: typed request, offline preflight, and live read-only inventory and planning APIs. Live planning requires a runtime inventory producer. Upgrade mutations require a qualified runtime adapter.
 
 ## Distinct modes
 
@@ -18,6 +18,12 @@ The future authenticated control-plane endpoint POST /api/v2/processes/{process}
 Run `atto-topology upgrade-plan INPUT.json` to get a JSON advisory from a supplied snapshot. The input contains the typed upgrade `request`, a `target_child` actor reference, and a `snapshot`. The snapshot records `process_id`, `process_generation`, `group`, `group_generation`, `code_revision`, `epoch`, the `current_child` and its `current` image identity, the parent `supervisor` reference, its `supervision_epoch`, its `restart_strategy`, and up to 256 direct `children` in registration order. Each child entry contains a `child` actor reference and a `kind` of `actor` or `supervisor`. Every reference carries an ID and incarnation generation.
 
 The plan binds the request to the supplied process boot, group revision, deployed image and exact target incarnation. Its `restart_scope` lists direct-child roots that would be affected **if Director decides to restart after a terminal failure**. A supervisor root represents its entire subtree. The planned actor upgrade itself requests no restart. Replacing a supervisor requires a subtree handoff and is rejected by this preflight. The command performs no network requests. Before executing a plan, Director must independently authenticate live inventory and recheck both the deployment and supervision epochs.
+
+### Live preflight
+
+Run `atto-topology upgrade-plan-live INPUT.json` (or `atto deploy plan --live INPUT.json` from a compatible CLI) with `ATTO_CONTROL_URL` and `ATTO_CONTROL_TOKEN`. Send `api_version: 2`, `process_id`, `expected_process_generation`, `group`, `target_child` (ID and generation), `mode`, `target` (the candidate image identity), and optional `migration_sha256`. The control plane obtains the current image and epochs from the registered runtime adapter, including the restart strategy and complete ordered direct children. A successful plan reports `advisory_from_live_inventory`. A client can fetch the same evidence using authenticated `GET /api/v2/processes/{process}/groups/{group}/supervisor-snapshot` with the query defined in the [runtime protocol](runtime-protocol.md).
+
+`POST /api/v2/upgrade-plans` computes an advisory using a bounded runtime GET. Repeated reads produce no operation IDs or ledger writes. A stale actor or boot requires fresh inspection. An unsupported runtime returns an explicit error.
 
 ## Runtime-owned phases
 

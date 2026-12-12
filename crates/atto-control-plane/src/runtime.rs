@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use atto_control_protocol::{
     ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessGeneration, ProcessId,
     ProcessSnapshot, RestartActorRequest, RuntimeError, ScaleGroupRequest,
+    upgrade::plan::{MAX_INVENTORY_BYTES, SupervisorInventory, SupervisorQuery},
+    validate_resource_name,
 };
 use reqwest::Client;
 
@@ -103,6 +105,76 @@ impl HttpRuntimeClient {
             .endpoint
             .join(&format!("__atto/control/v2/{suffix}"))
             .context("construct runtime control URL")
+    }
+
+    pub(crate) async fn supervisor_inventory(
+        &self,
+        target: &RuntimeTarget,
+        group: &str,
+        query: &SupervisorQuery,
+    ) -> anyhow::Result<SupervisorInventory> {
+        validate_resource_name(group)?;
+        query.validate()?;
+        let mut response = self
+            .client
+            .get(Self::endpoint(
+                target,
+                &format!("groups/{group}/supervisor-snapshot"),
+            )?)
+            .query(query)
+            .bearer_auth(target.token.as_ref())
+            .send()
+            .await
+            .context("connect to runtime inventory")?;
+        let status = response.status();
+        let mut bytes = Vec::new();
+        anyhow::ensure!(
+            response
+                .content_length()
+                .is_none_or(|length| length <= MAX_INVENTORY_BYTES as u64),
+            "runtime inventory response exceeds its limit"
+        );
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(
+                chunk.len() <= MAX_INVENTORY_BYTES - bytes.len(),
+                "runtime inventory response exceeds its limit"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            let code = serde_json::from_slice::<RuntimeError>(&bytes)
+                .ok()
+                .map(|error| error.code);
+            let (public_code, message) = match (status.as_u16(), code.as_deref()) {
+                (409, Some("stale_process_generation")) => {
+                    ("stale_process_generation", "runtime process boot changed")
+                }
+                (409, Some("stale_actor_generation")) => {
+                    ("stale_actor_generation", "target actor incarnation changed")
+                }
+                (404, Some("unknown_supervised_child")) => (
+                    "unknown_supervised_child",
+                    "actor is absent from this group",
+                ),
+                (404 | 501, _) => (
+                    "supervisor_inventory_unsupported",
+                    "runtime has no supervisor inventory endpoint",
+                ),
+                _ => return Err(anyhow!("runtime inventory request returned HTTP {status}")),
+            };
+            let public_status = if status.as_u16() == 501 {
+                404
+            } else {
+                status.as_u16()
+            };
+            return Err(anyhow::Error::new(RuntimeHttpError {
+                status: public_status,
+                code: public_code.into(),
+                message: message.into(),
+                retryable: false,
+            }));
+        }
+        serde_json::from_slice(&bytes).context("decode runtime supervisor inventory")
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(

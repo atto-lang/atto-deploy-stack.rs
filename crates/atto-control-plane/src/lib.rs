@@ -5,6 +5,7 @@ pub mod auth;
 pub mod config;
 pub mod ledger;
 pub mod runtime;
+pub mod runtime_inventory;
 pub mod ui;
 
 use std::sync::Arc;
