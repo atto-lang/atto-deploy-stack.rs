@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 const MAX_SUMMARY_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -121,11 +121,205 @@ pub struct AuditPage {
     pub next_cursor: Option<i64>,
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KubernetesPolicyKey {
+    pub cluster_id: Uuid,
+    pub deployment_uid: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+impl KubernetesPolicyKey {
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.cluster_id.is_nil() {
+            bail!("missing Kubernetes cluster identity");
+        }
+        validate_field("deployment UID", &self.deployment_uid, 128)?;
+        validate_field("namespace", &self.namespace, 253)?;
+        validate_field("deployment name", &self.name, 253)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KubernetesPolicy {
+    pub epoch: std::num::NonZeroU64,
+    pub replicas: u32,
+    pub max_replicas: u32,
+}
+
+fn validate_kubernetes_capacity(replicas: u32, max_replicas: u32) -> anyhow::Result<()> {
+    if replicas > max_replicas || max_replicas > i32::MAX as u32 {
+        bail!("invalid Kubernetes capacity");
+    }
+    Ok(())
+}
+
+fn read_kubernetes_policy(
+    connection: &Connection,
+    key: &KubernetesPolicyKey,
+) -> anyhow::Result<KubernetesPolicy> {
+    let (bytes, replicas, max_replicas): (Vec<u8>, u32, u32) = connection.query_row(
+        "SELECT epoch,replicas,max_replicas FROM kubernetes_policy_v1
+         WHERE cluster_id=?1 AND deployment_uid=?2 AND namespace=?3 AND name=?4",
+        params![key.cluster_id.to_string(), key.deployment_uid, key.namespace, key.name],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).context("read enrolled Kubernetes policy")?;
+    let bytes: [u8; 8] = bytes.try_into().map_err(|_| anyhow!("invalid policy epoch length"))?;
+    let epoch = std::num::NonZeroU64::new(u64::from_be_bytes(bytes))
+        .context("invalid zero policy epoch")?;
+    validate_kubernetes_capacity(replicas, max_replicas)?;
+    Ok(KubernetesPolicy { epoch, replicas, max_replicas })
+}
+
 pub struct OperationLedger {
     connection: Mutex<Connection>,
 }
 
 impl OperationLedger {
+
+    /// Reserve one growth operation against a current enrolled policy. This
+    /// records local admission only: it does not authorize or perform remote I/O.
+    /// This draft intentionally has no release path until remote outcome
+    /// attribution is specified. Recovery must never automatically redispatch.
+    pub fn reserve_kubernetes_growth(
+        &self,
+        key: &KubernetesPolicyKey,
+        cluster_id: Uuid,
+        operation_id: Uuid,
+        seen: &crate::kubernetes::Observed<'_>,
+    ) -> anyhow::Result<()> {
+        key.validate()?;
+        if cluster_id != key.cluster_id || operation_id.is_nil() {
+            bail!("invalid Kubernetes reservation identity");
+        }
+        validate_field("resource version", seen.resource_version, 256)?;
+        let generation = i64::try_from(seen.generation)
+            .context("Kubernetes generation exceeds signed range")?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let policy = read_kubernetes_policy(&tx, key)?;
+        let desired = crate::kubernetes::Desired {
+            uid: &key.deployment_uid,
+            namespace: &key.namespace,
+            name: &key.name,
+            replicas: policy.replicas,
+            max_replicas: policy.max_replicas,
+        };
+        let crate::kubernetes::Decision::ScaleUp { replicas, .. } =
+            crate::kubernetes::reconcile(&desired, seen)
+        else {
+            bail!("Kubernetes observation does not admit growth");
+        };
+        let epoch = policy.epoch.get().to_be_bytes();
+        tx.execute(
+            "INSERT INTO kubernetes_growth_reservation_v1
+             (cluster_id,deployment_uid,operation_id,epoch,resource_version,generation,
+              previous_replicas,target_replicas,state)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'reserved')",
+            params![key.cluster_id.to_string(), key.deployment_uid, operation_id.to_string(),
+                epoch.as_slice(), seen.resource_version, generation, seen.spec_replicas, replicas],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Mark possible dispatch as uncertain. No retry or release follows.
+    pub fn mark_kubernetes_growth_uncertain(
+        &self,
+        key: &KubernetesPolicyKey,
+        operation_id: Uuid,
+    ) -> anyhow::Result<()> {
+        key.validate()?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        read_kubernetes_policy(&tx, key)?;
+        let changed = tx.execute(
+            "UPDATE kubernetes_growth_reservation_v1 SET state='uncertain'
+             WHERE cluster_id=?1 AND deployment_uid=?2 AND operation_id=?3",
+            params![key.cluster_id.to_string(), key.deployment_uid, operation_id.to_string()],
+        )?;
+        if changed != 1 {
+            bail!("no matching Kubernetes reservation");
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+
+    /// Explicit enrollment only. An existing identity cannot be reset to epoch one.
+    pub fn enroll_kubernetes_policy(
+        &self,
+        key: &KubernetesPolicyKey,
+        replicas: u32,
+        max_replicas: u32,
+    ) -> anyhow::Result<KubernetesPolicy> {
+        key.validate()?;
+        validate_kubernetes_capacity(replicas, max_replicas)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let epoch = 1_u64.to_be_bytes();
+        tx.execute(
+            "INSERT INTO kubernetes_policy_v1
+             (cluster_id,deployment_uid,namespace,name,epoch,replicas,max_replicas)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![key.cluster_id.to_string(), key.deployment_uid, key.namespace,
+                key.name, epoch.as_slice(), replicas, max_replicas],
+        )?;
+        tx.commit()?;
+        Ok(KubernetesPolicy { epoch: std::num::NonZeroU64::MIN, replicas, max_replicas })
+    }
+
+    /// Read a previously enrolled policy. Missing or mismatched identity fails closed.
+    pub fn kubernetes_policy(&self, key: &KubernetesPolicyKey) -> anyhow::Result<KubernetesPolicy> {
+        key.validate()?;
+        let connection = self.lock()?;
+        read_kubernetes_policy(&connection, key)
+    }
+
+    /// Serialize updates across connections and commit before returning a new epoch.
+    /// Even identical values consume a revision. No automatic enrollment on recovery.
+    pub fn revise_kubernetes_policy(
+        &self,
+        key: &KubernetesPolicyKey,
+        expected: std::num::NonZeroU64,
+        replicas: u32,
+        max_replicas: u32,
+    ) -> anyhow::Result<KubernetesPolicy> {
+        key.validate()?;
+        validate_kubernetes_capacity(replicas, max_replicas)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reserved: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kubernetes_growth_reservation_v1
+             WHERE cluster_id=?1 AND deployment_uid=?2)",
+            params![key.cluster_id.to_string(), key.deployment_uid],
+            |row| row.get(0),
+        )?;
+        if reserved {
+            bail!("Kubernetes growth reservation requires resolution before policy revision");
+        }
+        let current = read_kubernetes_policy(&tx, key)?;
+        if current.epoch != expected {
+            bail!("stale Kubernetes policy epoch");
+        }
+        let next = crate::kubernetes::next_policy_epoch(expected)
+            .context("Kubernetes policy epoch exhausted")?;
+        let old_bytes = expected.get().to_be_bytes();
+        let next_bytes = next.get().to_be_bytes();
+        let changed = tx.execute(
+            "UPDATE kubernetes_policy_v1 SET epoch=?1,replicas=?2,max_replicas=?3
+             WHERE cluster_id=?4 AND deployment_uid=?5 AND namespace=?6 AND name=?7 AND epoch=?8",
+            params![next_bytes.as_slice(), replicas, max_replicas, key.cluster_id.to_string(),
+                key.deployment_uid, key.namespace, key.name, old_bytes.as_slice()],
+        )?;
+        if changed != 1 {
+            bail!("Kubernetes policy update lost its precondition");
+        }
+        tx.commit()?;
+        Ok(KubernetesPolicy { epoch: next, replicas, max_replicas })
+    }
+
     /// Open or create a durable ledger at `path`. Parent directories must
     /// already exist so deployment setup remains explicit.
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -202,6 +396,29 @@ impl OperationLedger {
                 correlation_id TEXT,
                 safe_summary TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS kubernetes_policy_v1 (
+                cluster_id TEXT NOT NULL,
+                deployment_uid TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                name TEXT NOT NULL,
+                epoch BLOB NOT NULL CHECK(typeof(epoch)='blob' AND length(epoch)=8 AND epoch != X'0000000000000000'),
+                replicas INTEGER NOT NULL CHECK(replicas BETWEEN 0 AND 2147483647),
+                max_replicas INTEGER NOT NULL CHECK(max_replicas BETWEEN replicas AND 2147483647),
+                PRIMARY KEY(cluster_id, deployment_uid)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS kubernetes_growth_reservation_v1 (
+                cluster_id TEXT NOT NULL,
+                deployment_uid TEXT NOT NULL,
+                operation_id TEXT NOT NULL UNIQUE,
+                epoch BLOB NOT NULL CHECK(typeof(epoch)='blob' AND length(epoch)=8 AND epoch != X'0000000000000000'),
+                resource_version TEXT NOT NULL,
+                generation INTEGER NOT NULL CHECK(generation > 0),
+                previous_replicas INTEGER NOT NULL CHECK(previous_replicas BETWEEN 0 AND 2147483647),
+                target_replicas INTEGER NOT NULL CHECK(target_replicas > previous_replicas AND target_replicas <= 2147483647),
+                state TEXT NOT NULL CHECK(state IN ('reserved','uncertain')),
+                PRIMARY KEY(cluster_id,deployment_uid),
+                FOREIGN KEY(cluster_id,deployment_uid) REFERENCES kubernetes_policy_v1(cluster_id,deployment_uid)
+            ) STRICT;
             CREATE INDEX IF NOT EXISTS audit_events_time_idx
                 ON audit_events(occurred_at_unix_ms DESC, sequence DESC);
             CREATE INDEX IF NOT EXISTS audit_events_operation_idx
@@ -1325,5 +1542,106 @@ mod tests {
         std::fs::hard_link(&real_path, &linked_path).unwrap();
         assert!(OperationLedger::open(&linked_path).is_err());
         assert_eq!(std::fs::read(&real_path).unwrap(), b"not a database");
+    }
+}
+
+#[cfg(test)]
+mod kubernetes_policy_tests {
+    use super::*;
+
+    fn key() -> KubernetesPolicyKey {
+        KubernetesPolicyKey {
+            cluster_id: Uuid::new_v4(),
+            deployment_uid: "deployment-uid".into(),
+            namespace: "default".into(),
+            name: "runtime".into(),
+        }
+    }
+
+    #[test]
+    fn policy_revision_survives_reopen_and_rejects_aba() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let key = key();
+        let ledger = OperationLedger::open(&path).unwrap();
+        let first = ledger.enroll_kubernetes_policy(&key, 2, 4).unwrap();
+        assert!(ledger.enroll_kubernetes_policy(&key, 2, 4).is_err());
+        let second = ledger.revise_kubernetes_policy(&key, first.epoch, 3, 4).unwrap();
+        drop(ledger);
+        let ledger = OperationLedger::open(&path).unwrap();
+        assert_eq!(ledger.kubernetes_policy(&key).unwrap(), second);
+        let third = ledger.revise_kubernetes_policy(&key, second.epoch, 2, 4).unwrap();
+        assert_eq!(third.epoch.get(), 3);
+        assert!(ledger.revise_kubernetes_policy(&key, first.epoch, 2, 4).is_err());
+        let mut wrong = key.clone();
+        wrong.namespace = "other".into();
+        assert!(ledger.kubernetes_policy(&wrong).is_err());
+        assert!(ledger.revise_kubernetes_policy(&key, third.epoch, 5, 4).is_err());
+        assert_eq!(ledger.kubernetes_policy(&key).unwrap(), third);
+    }
+
+    #[test]
+    fn two_connections_cannot_commit_same_expected_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let key = key();
+        let a = OperationLedger::open(&path).unwrap();
+        let initial = a.enroll_kubernetes_policy(&key, 1, 4).unwrap();
+        let b = OperationLedger::open(&path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (x, y) = std::thread::scope(|scope| {
+            let x = scope.spawn(|| {
+                barrier.wait();
+                a.revise_kubernetes_policy(&key, initial.epoch, 2, 4).is_ok()
+            });
+            let y = scope.spawn(|| {
+                barrier.wait();
+                b.revise_kubernetes_policy(&key, initial.epoch, 3, 4).is_ok()
+            });
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        assert_ne!(x, y);
+        assert_eq!(a.kubernetes_policy(&key).unwrap().epoch.get(), 2);
+    }
+}
+
+#[cfg(test)]
+mod kubernetes_reservation_tests {
+    use super::*;
+    use crate::kubernetes::Observed;
+
+    #[test]
+    fn reservation_blocks_replay_and_policy_change_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.sqlite");
+        let key = KubernetesPolicyKey {
+            cluster_id: Uuid::new_v4(), deployment_uid: "d".into(),
+            namespace: "n".into(), name: "app".into(),
+        };
+        let seen = Observed {
+            uid: "d", namespace: "n", name: "app", resource_version: "opaque",
+            generation: 1, observed_generation: 1, spec_replicas: 1,
+            actual_replicas: 1, ready_replicas: 1, updated_replicas: 1,
+            terminating: false,
+        };
+        let ledger = OperationLedger::open(&path).unwrap();
+        let policy = ledger.enroll_kubernetes_policy(&key, 2, 4).unwrap();
+        let op = Uuid::new_v4();
+        assert!(ledger.reserve_kubernetes_growth(&key, Uuid::new_v4(), op, &seen).is_err());
+        ledger.reserve_kubernetes_growth(&key, key.cluster_id, op, &seen).unwrap();
+        drop(ledger);
+        let ledger = OperationLedger::open(&path).unwrap();
+        assert!(ledger.reserve_kubernetes_growth(&key, key.cluster_id, op, &seen).is_err());
+        assert!(ledger.reserve_kubernetes_growth(&key, key.cluster_id, Uuid::new_v4(), &seen).is_err());
+        assert!(ledger.revise_kubernetes_policy(&key, policy.epoch, 3, 4).is_err());
+        assert!(ledger.mark_kubernetes_growth_uncertain(&key, Uuid::new_v4()).is_err());
+        ledger.mark_kubernetes_growth_uncertain(&key, op).unwrap();
+        assert!(ledger.revise_kubernetes_policy(&key, policy.epoch, 3, 4).is_err());
+        let connection = ledger.lock().unwrap();
+        let state: String = connection.query_row(
+            "SELECT state FROM kubernetes_growth_reservation_v1 WHERE operation_id=?1",
+            [op.to_string()], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(state, "uncertain");
     }
 }
