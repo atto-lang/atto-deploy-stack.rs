@@ -79,3 +79,38 @@ kubectl --context "$CTX" -n "$NS" delete service atto-edge
 # After confirming withdrawal, using the original dedicated installation manifest
 kubectl --context "$CTX" delete --ignore-not-found -f edge.json
 ```
+
+## Check both forwarding tables
+
+For the directly connected IPv4 profile where each worker's InternalIP is
+its BGP next hop, export the installed forwarding entry from each router.
+Normalize each to a separate JSON file like this two-worker example.
+Use the actual observation time in Unix seconds for captured_at.
+
+```json
+{"router":"192.0.2.201","prefix":"192.0.2.200/32","captured_at":1797000000,
+ "next_hops":["192.0.2.1","192.0.2.2"]}
+```
+
+```sh
+python3 audit.py "$CTX" "$NS" "$VIP" "$ROUTER_A" "$ROUTER_B" a.json b.json --expected 50
+```
+
+The audit reads Kubernetes and compares the supplied snapshots with ready
+workers, Service identity, VIP, port and IPv4 EndpointSlices. It rejects
+snapshots older than 60 seconds or dated in the future. Use synchronized
+clocks. The reports must come from a trusted operator or collector. This
+tool cannot authenticate their contents, query the routers or establish
+that packets actually flow. Recheck after convergence.
+
+## Local forwarding experiment
+
+Run python3 -m unittest -v with Python 3.9+ and OpenSSL 1.1.1+ on PATH.
+The forwarding test creates a temporary certificate, 50 loopback TLS
+listeners in one process and a fixed keyed receiver in another process.
+It tests cross-ingress retries, conflicting payloads, stale epochs,
+misdirected keys and exhausted hop budgets. See the proposed
+[Atto Theater routing contract](https://github.com/atto-lang/atto-spec/pull/853).
+This Python fixture uses server-authenticated TLS, a synthetic protocol and
+volatile state. It provides no runtime adapter, durable deduplication,
+client authorization, owner election, BGP or HTTP qualification.
