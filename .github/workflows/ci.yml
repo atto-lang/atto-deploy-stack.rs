@@ -26,6 +26,11 @@ jobs:
       - run: node formal/verify_runtime_registry_admission.mjs
       - run: node formal/verify_runtime_rejection_policy.mjs
       - run: node formal/verify_restart_admission.mjs
+      - run: node formal/verify_scale_settlement.mjs
+      - run: node formal/verify_reservation_recovery.mjs
+      - run: python3 formal/verify_scale_sqlite.py
+      - run: python3 formal/verify_scale_crash.py
+      - run: node formal/verify_atomic_ownership_batch.mjs
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --all-targets
       - run: cargo clippy --workspace --all-targets -- -D warnings

@@ -290,6 +290,7 @@ impl RuntimeOperations for HttpRuntimeClient {
             request.idempotency_key,
         )?;
         validate_replica_count(request.desired_replicas)?;
+        atto_control_protocol::validate_scale_generation(request.expected_generation)?;
         self.post_json(target, &format!("groups/{group}/scale"), request)
             .await
     }
