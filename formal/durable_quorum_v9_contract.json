@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "scope": "single-slot durable acceptor; candidate parity scenarios, not execution receipts",
+  "ballot_encoding": "unsigned 64-bit integer encoded in eight big-endian bytes; JSON ballots expressed as decimal strings",
+  "backends": [
+    "java",
+    "rs",
+    "llvm",
+    "net",
+    "cranelift",
+    "wasm",
+    "js",
+    "forge",
+    "wasmtime"
+  ],
+  "cases": [
+    {
+      "id": "signed-boundary",
+      "ballots": [
+        "9223372036854775807",
+        "9223372036854775808"
+      ],
+      "expected": "monotonic acceptance"
+    },
+    {
+      "id": "max-ballot",
+      "ballots": [
+        "18446744073709551615",
+        "1"
+      ],
+      "expected": "stale second request"
+    },
+    {
+      "id": "same-ballot-conflict",
+      "expected": "one effect-free rejection"
+    },
+    {
+      "id": "missing-recovery",
+      "expected": "fail closed"
+    },
+    {
+      "id": "wrong-identity",
+      "expected": "fail closed"
+    },
+    {
+      "id": "before-update-crash",
+      "expected": "old durable state"
+    },
+    {
+      "id": "before-commit-crash",
+      "expected": "old durable state"
+    },
+    {
+      "id": "after-commit-crash",
+      "expected": "new durable state"
+    },
+    {
+      "id": "concurrent-conflicting-value",
+      "expected": "exactly one accepted value"
+    },
+    {
+      "id": "same-ballot-replay",
+      "expected": "same accepted value"
+    }
+  ]
+}
