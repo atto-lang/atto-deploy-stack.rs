@@ -43,8 +43,20 @@ jobs:
       - run: python3 formal/verify_scale_crash.py
       - run: node formal/verify_atomic_ownership_batch.mjs
       - run: python3 formal/verify_desired_capacity.py
+      - run: python3 formal/verify_reservation_intent.py
+      - run: python3 formal/verify_runtime_dedup.py
+      - run: python3 formal/verify_slot_reconcile.py
+      - run: node formal/verify_multislot_capacity.mjs
+      - run: python3 formal/verify_capacity_sqlite.py
+      - run: node formal/verify_multiprovider_fence.mjs
+      - run: python3 formal/verify_multiprovider_sqlite.py
+      - name: Compile and execute standalone Wasm admission reference
+        run: |
+          clang --target=wasm32 -std=c17 -ffreestanding -Wall -Wextra -Werror -nostdlib -Wl,--no-entry -Wl,--export=admit -O2 formal/runtime_dedup_admission.c -o /tmp/runtime-dedup.wasm
+          node formal/verify_runtime_dedup_wasm.mjs /tmp/runtime-dedup.wasm
       - run: node formal/verify_runtime_receipt_replay.mjs
       - run: node formal/verify_actor_query_admission.mjs
+      - run: node formal/verify_receipt_required_transitions.mjs
       - name: Install native Z3 solver
         run: |
           sudo apt-get update
