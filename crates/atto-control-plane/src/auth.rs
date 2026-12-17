@@ -11,12 +11,17 @@ pub async fn require_bearer(
     request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let supplied = request
-        .headers()
-        .get(AUTHORIZATION)
+    // Reject ambiguous credentials rather than choosing the first header.
+    // Intermediaries can disagree about which duplicate value is authoritative.
+    let mut credentials = request.headers().get_all(AUTHORIZATION).iter();
+    let supplied = credentials
+        .next()
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or(StatusCode::UNAUTHORIZED)?;
+    if credentials.next().is_some() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
 
     let expected = expected.as_bytes();
     let supplied = supplied.as_bytes();
@@ -38,6 +43,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_duplicate_and_combined_authorization_headers() {
+        let app = Router::new()
+            .route("/api", get(ok))
+            .layer(middleware::from_fn_with_state(
+                Arc::<str>::from("a sufficiently long test token"),
+                require_bearer,
+            ));
+
+        let valid = "Bearer a sufficiently long test token";
+        let invalid = "Bearer a sufficiently long wrong token";
+        for values in [
+            vec![valid, invalid],
+            vec![invalid, valid],
+            vec![valid, valid],
+            vec!["Bearer a sufficiently long test token, Bearer wrong"],
+        ] {
+            let mut request = Request::new(Body::empty());
+            *request.uri_mut() = "/api".parse().unwrap();
+            for value in values {
+                request
+                    .headers_mut()
+                    .append(AUTHORIZATION, value.parse().unwrap());
+            }
+            let rejected = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
     async fn api_route_requires_exact_bearer_token() {
         let app = Router::new()
             .route("/api", get(ok))
@@ -46,9 +80,11 @@ mod tests {
                 require_bearer,
             ));
 
+        let mut missing_token = Request::new(Body::empty());
+        *missing_token.uri_mut() = "/api".parse().unwrap();
         let unauthorized = app
             .clone()
-            .oneshot(Request::new(Body::empty()))
+            .oneshot(missing_token)
             .await
             .unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
