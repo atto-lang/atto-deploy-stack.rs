@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "scope": "single-slot current-ballot binding; reference fixtures, no backend execution",
+  "encoding": "unsigned decimal strings; a/z denote 32 repeated ASCII bytes; null denotes unbound",
+  "backends": [
+    "java",
+    "rs",
+    "llvm",
+    "net",
+    "cranelift",
+    "wasm",
+    "js",
+    "forge",
+    "wasmtime"
+  ],
+  "cases": [
+    {
+      "id": "unallocated",
+      "last": "0",
+      "bound": null,
+      "ballot": "0",
+      "value": "a",
+      "expected": "stale"
+    },
+    {
+      "id": "first-bind",
+      "last": "65543",
+      "bound": null,
+      "ballot": "65543",
+      "value": "a",
+      "expected": "ok"
+    },
+    {
+      "id": "same-replay",
+      "last": "65543",
+      "bound": "a",
+      "ballot": "65543",
+      "value": "a",
+      "expected": "ok"
+    },
+    {
+      "id": "conflicting-replay",
+      "last": "65543",
+      "bound": "a",
+      "ballot": "65543",
+      "value": "z",
+      "expected": "conflict"
+    },
+    {
+      "id": "superseded",
+      "last": "131079",
+      "bound": null,
+      "ballot": "65543",
+      "value": "a",
+      "expected": "stale"
+    },
+    {
+      "id": "future-ballot",
+      "last": "65543",
+      "bound": null,
+      "ballot": "131079",
+      "value": "a",
+      "expected": "stale"
+    },
+    {
+      "id": "unsigned-boundary",
+      "last": "9223372036854775815",
+      "bound": null,
+      "ballot": "9223372036854775815",
+      "value": "a",
+      "expected": "ok"
+    },
+    {
+      "id": "unsigned-stale",
+      "last": "9223372036854775815",
+      "bound": "a",
+      "ballot": "65543",
+      "value": "z",
+      "expected": "stale"
+    },
+    {
+      "id": "maximum-suffix",
+      "last": "18446744073709486087",
+      "bound": null,
+      "ballot": "18446744073709486087",
+      "value": "z",
+      "expected": "ok"
+    }
+  ]
+}
