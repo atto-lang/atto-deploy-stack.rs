@@ -24,3 +24,6 @@ jobs:
 
       - name: Bounded migration model
         run: node formal/verify_topology_migration.mjs
+
+      - name: Exhaustive observability admission model
+        run: python3 formal/verify_actor_observability.py
