@@ -267,6 +267,44 @@ impl OperationLedger {
         Ok(Decision::Reserved(ticket))
     }
 
+    /// Atomically bind a caller's exact reservation identity to a durable
+    /// operation intent. This only records intent; it does not send a command.
+    /// A newer desired revision cannot replace the unresolved ticket.
+    pub fn record_reserved_scale_intent(
+        &self,
+        process: Uuid,
+        group: &str,
+        key: Uuid,
+        revision: i64,
+    ) -> Result<(ScaleGroupRequest, super::OperationRecord, bool)> {
+        validate_target(process, group)?;
+        ensure!(!key.is_nil() && revision > 0, "invalid reservation identity");
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = load(&tx, process, group)?.context("desired row missing")?;
+        let ticket = row.pending.context("no pending reservation")?;
+        ensure!(
+            ticket.revision == revision && ticket.request.idempotency_key == key,
+            "reservation identity mismatch"
+        );
+        let request = ticket.request;
+        let intent = super::OperationIntent {
+            idempotency_key: key,
+            kind: "scale_group".into(),
+            target: format!(
+                "process:{process}/process-generation:{}/group:{group}",
+                request.expected_process_generation
+            ),
+            principal: "shared-token:local-operator".into(),
+            request_fingerprint: format!("{:x}", Sha256::digest(serde_json::to_vec(&request)?)),
+            safe_summary: format!("Set group {group} desired replicas to {}", request.desired_replicas),
+            correlation_id: None,
+        };
+        let (record, duplicate) = Self::record_intent_in_transaction(&tx, &intent)?;
+        tx.commit()?;
+        Ok((request, record, duplicate))
+    }
+
     /// Settle only from a matching converged ledger record plus a consistent
     /// observation of the exact process boot and a strictly newer group
     /// generation. Failed/unknown/accepted operations remain reserved.
@@ -394,6 +432,40 @@ mod tests {
             }],
             accounting_consistent: true,
         }
+    }
+
+    #[test]
+    fn reserved_intent_binds_ticket_and_preserves_newer_desired_revision() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let process = Uuid::new_v4();
+        let observed = snapshot(process, Uuid::new_v4());
+        ledger.set_desired_scale(process, "workers", 0, 2).unwrap();
+        let Decision::Reserved(ticket) = ledger
+            .reserve_desired_scale(process, "workers", &observed)
+            .unwrap()
+        else {
+            panic!("missing reservation");
+        };
+        ledger.set_desired_scale(process, "workers", 1, 3).unwrap();
+        let key = ticket.request.idempotency_key;
+        assert!(ledger.record_reserved_scale_intent(process, "workers", key, 2).is_err());
+        assert!(ledger.record_reserved_scale_intent(process, "workers", Uuid::new_v4(), 1).is_err());
+        assert!(ledger.get_operation_by_key(key).unwrap().is_none());
+        let (request, record, duplicate) = ledger
+            .record_reserved_scale_intent(process, "workers", key, 1)
+            .unwrap();
+        assert!(!duplicate);
+        assert_eq!(request, ticket.request);
+        let (again, replay, duplicate) = ledger
+            .record_reserved_scale_intent(process, "workers", key, 1)
+            .unwrap();
+        assert!(duplicate);
+        assert_eq!(again, request);
+        assert_eq!(replay.operation_id, record.operation_id);
+        let row = ledger.desired_scale(process, "workers").unwrap().unwrap();
+        assert_eq!(row.revision, 2);
+        assert_eq!(row.replicas, 3);
+        assert_eq!(row.pending, Some(ticket));
     }
 
     #[test]

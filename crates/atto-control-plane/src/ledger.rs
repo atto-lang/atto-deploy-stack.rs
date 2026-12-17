@@ -265,6 +265,20 @@ impl OperationLedger {
         &self,
         intent: &OperationIntent,
     ) -> anyhow::Result<(OperationRecord, bool)> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = Self::record_intent_in_transaction(&tx, intent)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn record_intent_in_transaction(
+        tx: &Transaction<'_>,
+        intent: &OperationIntent,
+    ) -> anyhow::Result<(OperationRecord, bool)> {
+        if intent.idempotency_key.is_nil() {
+            bail!("idempotency key must not be nil");
+        }
         validate_field("kind", &intent.kind, 128)?;
         validate_field("target", &intent.target, 512)?;
         validate_field("principal", &intent.principal, 256)?;
@@ -274,8 +288,6 @@ impl OperationLedger {
             validate_field("correlation ID", value, 128)?;
         }
 
-        let mut connection = self.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<OperationRecord> = tx
             .query_row(
                 "SELECT operation_id,idempotency_key,kind,target,principal,request_fingerprint,
@@ -295,7 +307,6 @@ impl OperationLedger {
             {
                 bail!("idempotency key was already used for a different command");
             }
-            tx.commit()?;
             return Ok((record, true));
         }
 
@@ -317,7 +328,7 @@ impl OperationLedger {
             ],
         )?;
         insert_event(
-            &tx,
+            tx,
             Some(operation_id),
             &intent.principal,
             "operation.intent",
@@ -329,7 +340,6 @@ impl OperationLedger {
             &intent.safe_summary,
             now,
         )?;
-        tx.commit()?;
 
         Ok((
             OperationRecord {
@@ -369,6 +379,20 @@ impl OperationLedger {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
+        // Only accept_runtime_operation may publish the first receipt.
+        if next == OperationStatus::Accepted {
+            bail!("acceptance requires an immutable runtime receipt");
+        }
+        // Legacy receipt-less rows remain readable, but cannot advance to a
+        // successful state. Failure remains available for explicit recovery.
+        if matches!(&next, OperationStatus::Running | OperationStatus::Converged)
+            && !(current.runtime_operation_id.is_some_and(|id| !id.is_nil())
+                && current.runtime_accepted_at_unix_ms.is_some_and(|at| {
+                    at > 0 && at <= i64::MAX as u64
+                }))
+        {
+            bail!("successful progression requires a valid runtime receipt");
+        }
         if !current.status.allows(&next) {
             bail!(
                 "illegal operation transition: {} -> {}",
@@ -1194,15 +1218,51 @@ mod tests {
     }
 
     #[test]
+    fn generic_transition_cannot_fabricate_or_advance_receiptless_success() {
+        let ledger = OperationLedger::open_in_memory().unwrap();
+        let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
+        let id = record.operation_id;
+        assert!(
+            ledger
+                .transition(id, OperationStatus::Accepted, "accepted", None, "fixture")
+                .is_err()
+        );
+        assert_eq!(ledger.get_operation(id).unwrap().unwrap(), record);
+        {
+            let connection = ledger.lock().unwrap();
+            connection
+                .execute(
+                    "UPDATE operations SET status='accepted' WHERE operation_id=?1",
+                    [id.to_string()],
+                )
+                .unwrap();
+        }
+        for next in [OperationStatus::Running, OperationStatus::Converged] {
+            assert!(
+                ledger
+                    .transition(id, next, "progress", None, "fixture")
+                    .is_err()
+            );
+        }
+        assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 1);
+        assert_eq!(
+            ledger
+                .transition(id, OperationStatus::Failed, "failed", None, "legacy recovery")
+                .unwrap()
+                .status,
+            OperationStatus::Failed
+        );
+    }
+
+    #[test]
     fn transitions_are_monotonic_and_terminal_states_cannot_reopen() {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
         ledger
-            .transition(
+            .accept_runtime_operation(
                 record.operation_id,
-                OperationStatus::Accepted,
-                "accepted",
-                None,
+                Uuid::new_v4(),
+                1_800_000_000_000,
                 "Runtime accepted operation",
             )
             .unwrap();

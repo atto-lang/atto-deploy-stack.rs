@@ -57,6 +57,7 @@ pub struct RuntimeRegistry {
 
 impl RuntimeRegistry {
     pub fn insert(&mut self, target: RuntimeTarget) -> anyhow::Result<()> {
+        crate::config::validate_runtime_url(&target.endpoint)?;
         // The registry is assembled before it is shared with request handlers.
         let targets = Arc::get_mut(&mut self.targets)
             .ok_or_else(|| anyhow!("cannot mutate a shared runtime registry"))?
@@ -108,6 +109,10 @@ impl HttpRuntimeClient {
     }
 
     fn endpoint(target: &RuntimeTarget, suffix: &str) -> anyhow::Result<Url> {
+        crate::config::validate_runtime_url(&target.endpoint)?;
+        if target.process_id.0.is_nil() {
+            return Err(anyhow!("runtime process ID must not be nil"));
+        }
         target
             .endpoint
             .join(&format!("__atto/control/v2/{suffix}"))
@@ -257,6 +262,19 @@ impl RuntimeOperations for HttpRuntimeClient {
         limit: u16,
         sort: &str,
     ) -> anyhow::Result<ActorPage> {
+        validate_process_generation(process_generation)?;
+        if !(1..=500).contains(&limit) {
+            return Err(anyhow!("actor page limit must be between 1 and 500"));
+        }
+        if cursor.is_some_and(|value| value.len() > 1024) {
+            return Err(anyhow!("actor cursor exceeds 1024 bytes"));
+        }
+        if !matches!(
+            sort,
+            "retained_bytes" | "cpu_time_ns" | "mailbox_bytes" | "recent"
+        ) {
+            return Err(anyhow!("invalid actor page sort"));
+        }
         let mut endpoint = Self::endpoint(target, "actors")?;
         {
             let mut query = endpoint.query_pairs_mut();
@@ -352,6 +370,57 @@ impl RuntimeOperations for HttpRuntimeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_and_direct_endpoint_reject_unsafe_transport() {
+        for endpoint in [
+            "http://runtime.example/",
+            "https://user:password@runtime.example/",
+            "https://runtime.example/?query=secret",
+            "https://runtime.example/#fragment",
+        ] {
+            let target = RuntimeTarget::new(
+                Uuid::new_v4(),
+                Url::parse(endpoint).unwrap(),
+                "fixture-token".to_owned(),
+            );
+            assert!(HttpRuntimeClient::endpoint(&target, "snapshot").is_err());
+            let mut registry = RuntimeRegistry::default();
+            assert!(registry.insert(target).is_err());
+        }
+        let target = RuntimeTarget::new(
+            Uuid::new_v4(),
+            Url::parse("http://[::1]:7444/").unwrap(),
+            "fixture-token".to_owned(),
+        );
+        assert!(HttpRuntimeClient::endpoint(&target, "snapshot").is_ok());
+        assert!(RuntimeRegistry::default().insert(target).is_ok());
+    }
+
+    #[tokio::test]
+    async fn direct_actor_page_client_rejects_invalid_query_before_io() {
+        let client = HttpRuntimeClient::new(Duration::from_secs(1)).unwrap();
+        let target = RuntimeTarget::new(
+            Uuid::new_v4(),
+            Url::parse("http://127.0.0.1:1/").unwrap(),
+            "fixture-token".to_owned(),
+        );
+        let generation = Uuid::new_v4();
+        let oversized = "x".repeat(1025);
+        for (boot, cursor, limit, sort) in [
+            (Uuid::nil(), None, 1, "recent"),
+            (generation, None, 0, "recent"),
+            (generation, None, 501, "recent"),
+            (generation, Some(oversized.as_str()), 1, "recent"),
+            (generation, None, 1, "unknown"),
+        ] {
+            let error = client
+                .actors(&target, boot, cursor, limit, sort)
+                .await
+                .unwrap_err();
+            assert!(!error.to_string().contains("list actors from Atto runtime process"));
+        }
+    }
 
     #[tokio::test]
     async fn direct_restart_rejects_mismatched_generation_before_io() {
