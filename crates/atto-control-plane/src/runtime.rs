@@ -4,7 +4,9 @@ use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use atto_control_protocol::{
     ActorPage, ActorRef, DeployRequest, OperationAccepted, ProcessGeneration, ProcessId,
-    ProcessSnapshot, RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_resource_name,
+    ProcessSnapshot, RestartActorRequest, RuntimeError, ScaleGroupRequest, validate_api_version,
+    validate_idempotency_key, validate_memory_limit, validate_process_generation,
+    validate_replica_count, validate_resource_name,
 };
 use reqwest::Client;
 
@@ -172,26 +174,42 @@ async fn read_bounded_response(mut response: reqwest::Response) -> anyhow::Resul
     Ok(body)
 }
 
+// An unstructured intermediary response is not proof that a mutation failed.
+fn decode_runtime_error(status: reqwest::StatusCode, body: &[u8]) -> RuntimeHttpError {
+    let error = serde_json::from_slice::<RuntimeError>(body)
+        .ok()
+        .filter(|error| !error.code.trim().is_empty())
+        .unwrap_or_else(|| RuntimeError {
+            code: "invalid_runtime_error".to_owned(),
+            message: format!("runtime returned HTTP {status} without a valid error body"),
+            retryable: true,
+        });
+    RuntimeHttpError {
+        status: status.as_u16(),
+        code: error.code,
+        message: error.message,
+        // Timeout and throttling responses do not establish non-admission.
+        retryable: error.retryable || matches!(status.as_u16(), 408 | 429),
+    }
+}
+
 async fn decode_response<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
 ) -> anyhow::Result<T> {
     let status = response.status();
     let body = read_bounded_response(response).await?;
     if !status.is_success() {
-        let error =
-            serde_json::from_slice::<RuntimeError>(&body).unwrap_or_else(|_| RuntimeError {
-                code: "invalid_runtime_error".to_owned(),
-                message: format!("runtime returned HTTP {status} without a valid error body"),
-                retryable: status.is_server_error(),
-            });
-        return Err(anyhow::Error::new(RuntimeHttpError {
-            status: status.as_u16(),
-            code: error.code,
-            message: error.message,
-            retryable: error.retryable,
-        }));
+        return Err(anyhow::Error::new(decode_runtime_error(status, &body)));
     }
     serde_json::from_slice::<T>(&body).context("decode runtime response")
+}
+
+// Public runtime clients may be used outside the HTTP control-plane router.
+fn validate_mutation(version: u16, generation: ProcessGeneration, key: Uuid) -> anyhow::Result<()> {
+    validate_api_version(version)?;
+    validate_process_generation(generation)?;
+    validate_idempotency_key(key)?;
+    Ok(())
 }
 
 #[async_trait]
@@ -266,6 +284,12 @@ impl RuntimeOperations for HttpRuntimeClient {
     ) -> anyhow::Result<OperationAccepted> {
         // Direct client callers (including CLI tools) must not bypass route admission.
         validate_resource_name(group).context("invalid supervisor group name")?;
+        validate_mutation(
+            request.api_version,
+            request.expected_process_generation,
+            request.idempotency_key,
+        )?;
+        validate_replica_count(request.desired_replicas)?;
         self.post_json(target, &format!("groups/{group}/scale"), request)
             .await
     }
@@ -275,6 +299,29 @@ impl RuntimeOperations for HttpRuntimeClient {
         target: &RuntimeTarget,
         request: &DeployRequest,
     ) -> anyhow::Result<OperationAccepted> {
+        validate_mutation(
+            request.api_version,
+            request.expected_process_generation,
+            request.idempotency_key,
+        )?;
+        for name in [
+            &request.application,
+            &request.version,
+            &request.actor_type,
+            &request.group,
+        ] {
+            validate_resource_name(name)?;
+        }
+        validate_replica_count(request.replicas)?;
+        validate_memory_limit(request.memory_limit_bytes_per_actor)?;
+        if matches!(
+            &request.state_model,
+            atto_control_protocol::GroupStateModel::Singleton
+                | atto_control_protocol::GroupStateModel::StatefulUnmanaged
+        ) && request.replicas != 1
+        {
+            anyhow::bail!("unsafe replica count for stateful deployment");
+        }
         self.post_json(target, "deployments", request).await
     }
 
@@ -284,6 +331,17 @@ impl RuntimeOperations for HttpRuntimeClient {
         actor: &ActorRef,
         request: &RestartActorRequest,
     ) -> anyhow::Result<OperationAccepted> {
+        validate_mutation(
+            request.api_version,
+            request.expected_process_generation,
+            request.idempotency_key,
+        )?;
+        if actor.id.is_nil() || actor.generation == 0 || actor != &request.actor {
+            anyhow::bail!("restart actor reference does not match a valid request identity");
+        }
+        if request.reason.trim().is_empty() || request.reason.len() > 512 {
+            anyhow::bail!("reason must contain 1 to 512 bytes");
+        }
         self.post_json(target, &format!("actors/{}/restart", actor.id), request)
             .await
     }
@@ -292,6 +350,77 @@ impl RuntimeOperations for HttpRuntimeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_restart_rejects_mismatched_generation_before_io() {
+        let client = HttpRuntimeClient::new(Duration::from_secs(1)).unwrap();
+        let target = RuntimeTarget::new(
+            Uuid::new_v4(),
+            Url::parse("http://127.0.0.1:1/").unwrap(),
+            "test-token".to_owned(),
+        );
+        let actor = ActorRef {
+            id: Uuid::new_v4(),
+            generation: 2,
+        };
+        let request = RestartActorRequest {
+            api_version: atto_control_protocol::API_VERSION,
+            actor: ActorRef {
+                id: actor.id,
+                generation: 1,
+            },
+            reason: "test restart".to_owned(),
+            expected_process_generation: Uuid::new_v4(),
+            idempotency_key: Uuid::new_v4(),
+        };
+        let error = client
+            .restart_actor(&target, &actor, &request)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "restart actor reference does not match a valid request identity"
+        );
+    }
+
+    #[test]
+    fn common_mutation_admission_rejects_nil_identity_and_unknown_version() {
+        let version = atto_control_protocol::API_VERSION;
+        let id = Uuid::new_v4();
+        assert!(validate_mutation(version, id, id).is_ok());
+        assert!(validate_mutation(version + 1, id, id).is_err());
+        assert!(validate_mutation(version, Uuid::nil(), id).is_err());
+        assert!(validate_mutation(version, id, Uuid::nil()).is_err());
+    }
+
+    #[test]
+    fn malformed_client_errors_never_establish_non_admission() {
+        for status in [400, 401, 403, 404, 409, 422] {
+            for body in [
+                b"".as_slice(),
+                b"<html>proxy error</html>",
+                b"{}",
+                b"{\"code\":\"\",\"message\":\"empty\",\"retryable\":false}",
+            ] {
+                let error =
+                    decode_runtime_error(reqwest::StatusCode::from_u16(status).unwrap(), body);
+                assert!(error.retryable);
+                assert_eq!(error.code, "invalid_runtime_error");
+            }
+        }
+    }
+
+    #[test]
+    fn timeout_and_throttling_remain_retryable_even_with_terminal_hint() {
+        let body = br#"{"code":"rejected","message":"not accepted","retryable":false}"#;
+        for status in [408, 429] {
+            let error = decode_runtime_error(reqwest::StatusCode::from_u16(status).unwrap(), body);
+            assert!(error.retryable);
+        }
+        let conflict = decode_runtime_error(reqwest::StatusCode::CONFLICT, body);
+        assert!(!conflict.retryable);
+        assert_eq!(conflict.code, "rejected");
+    }
 
     #[tokio::test]
     async fn registry_rejects_nil_and_over_capacity_without_mutation() {
