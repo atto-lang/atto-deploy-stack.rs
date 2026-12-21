@@ -57,3 +57,32 @@ class Paths(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.verify()
                 obj[key] = old
+
+    def test_extra_ready_ipv4_endpoint(self):
+        self.slice["endpoints"].append(self.slice["endpoints"][0].copy())
+        with self.assertRaisesRegex(ValueError, "one ready"):
+            self.verify()
+
+    def test_withdrawal_and_recovery(self):
+        from copy import deepcopy
+        samples = []
+        for i in range(3):
+            sample = deepcopy(dict(nodes=self.nodes, service=self.svc,
+                                   slices=dict(items=[self.slice]), reports=self.reports,
+                                   now=110+20*i))
+            for report in sample["reports"]:
+                report["captured_at"] += 20*i
+                if i == 1:
+                    report["next_hops"].pop(17)
+            if i == 1:
+                sample["nodes"]["items"].pop(17)
+                sample["slices"]["items"][0]["endpoints"].pop(17)
+            samples.append(sample)
+        audit.audit_withdrawal(samples, self.vip, self.routers, "17")
+        with self.assertRaisesRegex(ValueError, "unexpected worker"):
+            audit.audit_withdrawal(samples, self.vip, self.routers, "18")
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            audit.audit_withdrawal(samples[:2]+samples[:1], self.vip, self.routers, "17")
+        samples[2]["reports"][1]["next_hops"].pop()
+        with self.assertRaisesRegex(ValueError, "forwarding mismatch"):
+            audit.audit_withdrawal(samples, self.vip, self.routers, "17")
