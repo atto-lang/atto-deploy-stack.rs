@@ -57,7 +57,46 @@ def audit(nodes, service, slices, reports, vip, routers, expected, now):
         hops = report["next_hops"]
         require(isinstance(hops, list) and len(hops) == expected and set(hops) == paths,
                 "forwarding mismatch on " + report["router"])
+    # A set of node names alone hides a second ready endpoint on a
+    # fully covered node. Restrict this check to IPv4 steady-state snapshots.
+    ready = [e for s in current for e in s["endpoints"]
+             if e.get("conditions", {}).get("ready") is True
+             and not e["conditions"].get("terminating")]
+    require(len(ready) == expected, "expected one ready IPv4 endpoint per worker")
     check(nodes, {"items": current}, expected)
+
+
+def audit_withdrawal(samples, vip, routers, removed, expected=50):
+    """Replay baseline, one selected worker withdrawn, and recovery.
+
+    Each sample contains nodes, service, slices, reports and now (capture
+    completion time). This validates supplied observations, not availability
+    between samples. The removed worker must return with its original IP.
+    """
+    require(expected > 1 and len(samples) == 3, "need three stages and at least two workers")
+    baseline = None
+    previous = None
+    for index, sample in enumerate(samples):
+        nodes, service = sample["nodes"], sample["service"]
+        reports, now = sample["reports"], sample["now"]
+        audit(nodes, service, sample["slices"], reports, vip, routers,
+              expected - int(index == 1), now)
+        require(previous is None or all(r["captured_at"] > previous for r in reports),
+                "stages overlap or reuse forwarding evidence")
+        previous = now
+        identity = {node["metadata"]["name"]: next(
+            a["address"] for a in node["status"]["addresses"]
+            if a["type"] == "InternalIP" and ipaddress.ip_address(a["address"]).version == 4)
+            for node in nodes["items"]}
+        if index == 0:
+            baseline = identity
+            uid = service["metadata"]["uid"]
+            require(removed in baseline, "unknown worker")
+        require(service["metadata"]["uid"] == uid, "Service replaced during drill")
+        wanted = baseline.copy()
+        if index == 1:
+            del wanted[removed]
+        require(identity == wanted, "unexpected worker or next-hop change")
 
 
 if __name__ == "__main__":
