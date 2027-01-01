@@ -50,18 +50,28 @@ pub struct ObservationResponse {
 
 impl ObservationResponse {
     pub fn validate(self, expected: ReceiptIdentity) -> Option<Observation> {
-        if self.api_version != crate::API_VERSION || !expected.valid() || self.identity != expected
+        if self.api_version != crate::API_VERSION
+            || !expected.valid()
+            || self.identity != expected
             || self.sequence.len() > 20
         {
             return None;
         }
         let sequence = self.sequence.parse::<u64>().ok()?;
-        if sequence == 0 || sequence.to_string() != self.sequence
-            || !matches!(self.progress, Progress::Running | Progress::Converged | Progress::Failed)
+        if sequence == 0
+            || sequence.to_string() != self.sequence
+            || !matches!(
+                self.progress,
+                Progress::Running | Progress::Converged | Progress::Failed
+            )
         {
             return None;
         }
-        Some(Observation { identity: self.identity, sequence, progress: self.progress })
+        Some(Observation {
+            identity: self.identity,
+            sequence,
+            progress: self.progress,
+        })
     }
 }
 
@@ -82,12 +92,20 @@ impl RecoveryIdentity {
         !self.process_id.is_nil()
             && !self.process_generation.is_nil()
             && !self.idempotency_key.is_nil()
-            && matches!(self.kind.as_str(), "scale_group" | "deploy" | "restart_actor")
+            && matches!(
+                self.kind.as_str(),
+                "scale_group" | "deploy" | "restart_actor"
+            )
             && self.target.len() <= 512
-            && self.target.starts_with(&format!("process:{}/process-generation:{}/",
-                self.process_id, self.process_generation))
+            && self.target.starts_with(&format!(
+                "process:{}/process-generation:{}/",
+                self.process_id, self.process_generation
+            ))
             && self.request_fingerprint.len() == 64
-            && self.request_fingerprint.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && self
+                .request_fingerprint
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     }
 }
 
@@ -102,14 +120,19 @@ pub struct RecoveryResponse {
 
 impl RecoveryResponse {
     pub fn validate(self, expected: &RecoveryIdentity) -> Option<crate::OperationAccepted> {
-        if self.api_version != crate::API_VERSION || !expected.valid()
-            || &self.identity != expected || self.runtime_operation_id.is_nil()
-            || self.accepted_at_unix_ms.len() > 19 {
+        if self.api_version != crate::API_VERSION
+            || !expected.valid()
+            || &self.identity != expected
+            || self.runtime_operation_id.is_nil()
+            || self.accepted_at_unix_ms.len() > 19
+        {
             return None;
         }
         let timestamp = self.accepted_at_unix_ms.parse::<u64>().ok()?;
-        if timestamp == 0 || timestamp > i64::MAX as u64
-            || timestamp.to_string() != self.accepted_at_unix_ms {
+        if timestamp == 0
+            || timestamp > i64::MAX as u64
+            || timestamp.to_string() != self.accepted_at_unix_ms
+        {
             return None;
         }
         Some(crate::OperationAccepted {
@@ -136,8 +159,10 @@ pub fn admit_observation(
         && report.sequence > last_sequence
         && matches!(
             (current, report.progress),
-            (Progress::Accepted, Progress::Running | Progress::Converged | Progress::Failed)
-                | (Progress::Running, Progress::Converged | Progress::Failed)
+            (
+                Progress::Accepted,
+                Progress::Running | Progress::Converged | Progress::Failed
+            ) | (Progress::Running, Progress::Converged | Progress::Failed)
         )
 }
 
@@ -150,14 +175,18 @@ mod tests {
         let process = Uuid::new_v4();
         let boot = Uuid::new_v4();
         let identity = RecoveryIdentity {
-            process_id: process, process_generation: boot, idempotency_key: Uuid::new_v4(),
+            process_id: process,
+            process_generation: boot,
+            idempotency_key: Uuid::new_v4(),
             kind: "scale_group".into(),
             target: format!("process:{process}/process-generation:{boot}/group:workers"),
             request_fingerprint: "a".repeat(64),
         };
         let valid = RecoveryResponse {
-            api_version: crate::API_VERSION, identity: identity.clone(),
-            runtime_operation_id: Uuid::new_v4(), accepted_at_unix_ms: "1".into(),
+            api_version: crate::API_VERSION,
+            identity: identity.clone(),
+            runtime_operation_id: Uuid::new_v4(),
+            accepted_at_unix_ms: "1".into(),
         };
         assert!(valid.clone().validate(&identity).is_some());
         for bad in ["0", "01", "+1", "-1", " 1", "9223372036854775808", "١", ""] {
@@ -188,11 +217,19 @@ mod tests {
             idempotency_key: Uuid::new_v4(),
         };
         for (value, expected) in [
-            ("0", None), ("1", Some(1)), ("01", None), ("+1", None),
-            (" 1", None), ("1\n", None), ("-1", None), ("1e3", None),
+            ("0", None),
+            ("1", Some(1)),
+            ("01", None),
+            ("+1", None),
+            (" 1", None),
+            ("1\n", None),
+            ("-1", None),
+            ("1e3", None),
             ("9007199254740993", Some(9007199254740993)),
             ("18446744073709551615", Some(u64::MAX)),
-            ("18446744073709551616", None), ("", None), ("١", None),
+            ("18446744073709551616", None),
+            ("", None),
+            ("١", None),
         ] {
             let response = ObservationResponse {
                 api_version: crate::API_VERSION,
@@ -200,7 +237,10 @@ mod tests {
                 sequence: value.to_owned(),
                 progress: Progress::Running,
             };
-            assert_eq!(response.validate(identity).map(|report| report.sequence), expected);
+            assert_eq!(
+                response.validate(identity).map(|report| report.sequence),
+                expected
+            );
         }
         let mut response = ObservationResponse {
             api_version: crate::API_VERSION,

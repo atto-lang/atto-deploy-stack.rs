@@ -5,8 +5,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use super::{Admission, Collector, Event, EventKind};
 use super::handoff::{MAX_DRAIN, MAX_HANDOFF};
+use super::{Admission, Collector, Event, EventKind};
 use uuid::Uuid;
 
 // Fixed internal representation, not a wire ABI. Each slot belongs to the

@@ -15,8 +15,8 @@ pub mod signed_decision;
 pub mod kubernetes;
 
 pub mod runtime;
-pub mod telemetry;
 pub mod runtime_inventory;
+pub mod telemetry;
 pub mod ui;
 
 use std::sync::Arc;

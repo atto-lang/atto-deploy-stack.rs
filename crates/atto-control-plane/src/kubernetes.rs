@@ -28,23 +28,32 @@ pub enum Decision<'a> {
     WaitForStableObservation,
     NoChange,
     DrainRequired,
-    ScaleUp { uid: &'a str, resource_version: &'a str, replicas: u32 },
+    ScaleUp {
+        uid: &'a str,
+        resource_version: &'a str,
+        replicas: u32,
+    },
 }
 
 /// Only plan increases to a pinned Deployment. A future executor must atomically
 /// enforce UID and resourceVersion against the exact object on every write.
 /// Scale-down is intentionally disabled: Kubernetes may choose arbitrary pods.
 pub fn reconcile<'a>(desired: &Desired<'_>, seen: &Observed<'a>) -> Decision<'a> {
-    if desired.uid.is_empty() || desired.namespace.is_empty() || desired.name.is_empty()
-        || desired.uid != seen.uid || desired.namespace != seen.namespace
-        || desired.name != seen.name || seen.resource_version.is_empty()
+    if desired.uid.is_empty()
+        || desired.namespace.is_empty()
+        || desired.name.is_empty()
+        || desired.uid != seen.uid
+        || desired.namespace != seen.namespace
+        || desired.name != seen.name
+        || seen.resource_version.is_empty()
     {
         return Decision::RejectIdentity;
     }
     if desired.replicas > desired.max_replicas || desired.max_replicas > i32::MAX as u32 {
         return Decision::RejectCapacity;
     }
-    if seen.terminating || seen.generation == 0
+    if seen.terminating
+        || seen.generation == 0
         || seen.generation != seen.observed_generation
         || seen.actual_replicas != seen.spec_replicas
         || seen.ready_replicas != seen.spec_replicas
@@ -67,18 +76,39 @@ pub fn reconcile<'a>(desired: &Desired<'_>, seen: &Observed<'a>) -> Decision<'a>
 mod tests {
     use super::*;
     fn desired(replicas: u32) -> Desired<'static> {
-        Desired { uid: "uid-a", namespace: "test", name: "runtime", replicas, max_replicas: 4 }
+        Desired {
+            uid: "uid-a",
+            namespace: "test",
+            name: "runtime",
+            replicas,
+            max_replicas: 4,
+        }
     }
     fn seen() -> Observed<'static> {
-        Observed { uid: "uid-a", namespace: "test", name: "runtime",
-            resource_version: "opaque-17", generation: 2, observed_generation: 2,
-            spec_replicas: 2, actual_replicas: 2, ready_replicas: 2,
-            updated_replicas: 2, terminating: false }
+        Observed {
+            uid: "uid-a",
+            namespace: "test",
+            name: "runtime",
+            resource_version: "opaque-17",
+            generation: 2,
+            observed_generation: 2,
+            spec_replicas: 2,
+            actual_replicas: 2,
+            ready_replicas: 2,
+            updated_replicas: 2,
+            terminating: false,
+        }
     }
     #[test]
     fn growth_preserves_fence() {
-        assert_eq!(reconcile(&desired(3), &seen()), Decision::ScaleUp {
-            uid: "uid-a", resource_version: "opaque-17", replicas: 3 });
+        assert_eq!(
+            reconcile(&desired(3), &seen()),
+            Decision::ScaleUp {
+                uid: "uid-a",
+                resource_version: "opaque-17",
+                replicas: 3
+            }
+        );
     }
     #[test]
     fn shrink_never_plans_a_write() {
@@ -103,13 +133,22 @@ mod tests {
     fn rollout_and_termination_block_growth() {
         let mut s = seen();
         s.observed_generation = 1;
-        assert_eq!(reconcile(&desired(3), &s), Decision::WaitForStableObservation);
+        assert_eq!(
+            reconcile(&desired(3), &s),
+            Decision::WaitForStableObservation
+        );
         s = seen();
         s.updated_replicas = 1;
-        assert_eq!(reconcile(&desired(3), &s), Decision::WaitForStableObservation);
+        assert_eq!(
+            reconcile(&desired(3), &s),
+            Decision::WaitForStableObservation
+        );
         s = seen();
         s.terminating = true;
-        assert_eq!(reconcile(&desired(3), &s), Decision::WaitForStableObservation);
+        assert_eq!(
+            reconcile(&desired(3), &s),
+            Decision::WaitForStableObservation
+        );
     }
     #[test]
     fn cap_is_enforced() {
@@ -136,9 +175,7 @@ pub fn decode_deployment(value: &serde_json::Value) -> Option<Observed<'_>> {
     }
     let generation = metadata.get("generation")?.as_u64()?;
     let observed_generation = status.get("observedGeneration")?.as_u64()?;
-    if generation == 0 || generation > i64::MAX as u64
-        || observed_generation > generation
-    {
+    if generation == 0 || generation > i64::MAX as u64 || observed_generation > generation {
         return None;
     }
     // A paused Deployment may not reconcile replica changes as expected.
@@ -152,7 +189,9 @@ pub fn decode_deployment(value: &serde_json::Value) -> Option<Observed<'_>> {
         Some(v) if v.as_u64() == Some(0) => {}
         _ => return None,
     }
-    let terminating = metadata.get("deletionTimestamp").is_some_and(|v| !v.is_null());
+    let terminating = metadata
+        .get("deletionTimestamp")
+        .is_some_and(|v| !v.is_null());
     Some(Observed {
         uid: text("uid")?,
         namespace: text("namespace")?,
@@ -190,16 +229,38 @@ mod decode_tests {
         let observed = decode_deployment(&v).unwrap();
         assert_eq!(observed.uid, "u");
         assert_eq!(observed.resource_version, "opaque");
-        let desired = Desired { uid:"u", namespace:"n", name:"d",
-            replicas:3, max_replicas:4 };
-        assert_eq!(reconcile(&desired, &observed), Decision::ScaleUp {
-            uid:"u", resource_version:"opaque", replicas:3 });
+        let desired = Desired {
+            uid: "u",
+            namespace: "n",
+            name: "d",
+            replicas: 3,
+            max_replicas: 4,
+        };
+        assert_eq!(
+            reconcile(&desired, &observed),
+            Decision::ScaleUp {
+                uid: "u",
+                resource_version: "opaque",
+                replicas: 3
+            }
+        );
     }
 
     #[test]
     fn missing_or_invalid_counters_fail_closed() {
-        for field in ["replicas", "readyReplicas", "updatedReplicas", "observedGeneration"] {
-            for invalid in [json!(null), json!(-1), json!("2"), json!(2.5), json!(4294967296_u64)] {
+        for field in [
+            "replicas",
+            "readyReplicas",
+            "updatedReplicas",
+            "observedGeneration",
+        ] {
+            for invalid in [
+                json!(null),
+                json!(-1),
+                json!("2"),
+                json!(2.5),
+                json!(4294967296_u64),
+            ] {
                 let mut v = deployment();
                 v["status"][field] = invalid;
                 assert!(decode_deployment(&v).is_none(), "{field}");
@@ -243,8 +304,12 @@ pub fn belongs_to_deployment(
     replica_set: &serde_json::Value,
     pod: &serde_json::Value,
 ) -> bool {
-    fn metadata<'a>(v: &'a serde_json::Value, api: &str, kind: &str,
-        namespace: &str) -> Option<&'a serde_json::Value> {
+    fn metadata<'a>(
+        v: &'a serde_json::Value,
+        api: &str,
+        kind: &str,
+        namespace: &str,
+    ) -> Option<&'a serde_json::Value> {
         if v.get("apiVersion")?.as_str()? != api || v.get("kind")?.as_str()? != kind {
             return None;
         }
@@ -262,18 +327,23 @@ pub fn belongs_to_deployment(
         let Some(refs) = m.get("ownerReferences").and_then(|v| v.as_array()) else {
             return false;
         };
-        let mut controllers = refs.iter().filter(|v| {
-            v.get("controller").and_then(|x| x.as_bool()) == Some(true)
-        });
-        let Some(o) = controllers.next() else { return false; };
+        let mut controllers = refs
+            .iter()
+            .filter(|v| v.get("controller").and_then(|x| x.as_bool()) == Some(true));
+        let Some(o) = controllers.next() else {
+            return false;
+        };
         controllers.next().is_none()
             && o.get("apiVersion").and_then(|v| v.as_str()) == Some("apps/v1")
             && o.get("kind").and_then(|v| v.as_str()) == Some(kind)
             && o.get("name").and_then(|v| v.as_str()) == Some(name)
             && o.get("uid").and_then(|v| v.as_str()) == Some(uid)
     }
-    if deployment.terminating || deployment.uid.is_empty()
-        || deployment.namespace.is_empty() || deployment.name.is_empty() {
+    if deployment.terminating
+        || deployment.uid.is_empty()
+        || deployment.namespace.is_empty()
+        || deployment.name.is_empty()
+    {
         return false;
     }
     let Some(rs) = metadata(replica_set, "apps/v1", "ReplicaSet", deployment.namespace) else {
@@ -285,7 +355,9 @@ pub fn belongs_to_deployment(
     let (Some(rs_name), Some(rs_uid)) = (
         rs.get("name").and_then(|v| v.as_str()),
         rs.get("uid").and_then(|v| v.as_str()),
-    ) else { return false; };
+    ) else {
+        return false;
+    };
     owner(rs, "Deployment", deployment.name, deployment.uid)
         && owner(p, "ReplicaSet", rs_name, rs_uid)
 }
@@ -293,7 +365,7 @@ pub fn belongs_to_deployment(
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     fn fixtures() -> (Value, Value, Value) {
         let d = json!({"apiVersion":"apps/v1","kind":"Deployment",
@@ -334,7 +406,10 @@ mod ownership_tests {
         assert!(!belongs_to_deployment(&observed, &rs, &changed));
         changed = p.clone();
         let duplicate = changed["metadata"]["ownerReferences"][0].clone();
-        changed["metadata"]["ownerReferences"].as_array_mut().unwrap().push(duplicate);
+        changed["metadata"]["ownerReferences"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
         assert!(!belongs_to_deployment(&observed, &rs, &changed));
         changed = p;
         changed["metadata"]["ownerReferences"][0]["controller"] = json!(false);
@@ -365,7 +440,11 @@ pub struct GrowthIntent {
 }
 
 impl GrowthIntent {
-    pub fn plan(desired: &Desired<'_>, seen: &Observed<'_>, policy_epoch: std::num::NonZeroU64) -> Option<Self> {
+    pub fn plan(
+        desired: &Desired<'_>,
+        seen: &Observed<'_>,
+        policy_epoch: std::num::NonZeroU64,
+    ) -> Option<Self> {
         let Decision::ScaleUp { replicas, .. } = reconcile(desired, seen) else {
             return None;
         };
@@ -384,7 +463,12 @@ impl GrowthIntent {
 
     /// Local revalidation only. A future writer must enforce preconditions
     /// atomically on the server and serialize changes to desired policy.
-    pub fn still_current(&self, desired: &Desired<'_>, seen: &Observed<'_>, policy_epoch: std::num::NonZeroU64) -> bool {
+    pub fn still_current(
+        &self,
+        desired: &Desired<'_>,
+        seen: &Observed<'_>,
+        policy_epoch: std::num::NonZeroU64,
+    ) -> bool {
         Self::plan(desired, seen, policy_epoch).as_ref() == Some(self)
     }
 }
@@ -398,13 +482,29 @@ mod intent_tests {
     }
 
     fn desired() -> Desired<'static> {
-        Desired { uid: "d", namespace: "n", name: "app", replicas: 3, max_replicas: 4 }
+        Desired {
+            uid: "d",
+            namespace: "n",
+            name: "app",
+            replicas: 3,
+            max_replicas: 4,
+        }
     }
 
     fn observed() -> Observed<'static> {
-        Observed { uid: "d", namespace: "n", name: "app", resource_version: "v1",
-            generation: 1, observed_generation: 1, spec_replicas: 2, actual_replicas: 2,
-            ready_replicas: 2, updated_replicas: 2, terminating: false }
+        Observed {
+            uid: "d",
+            namespace: "n",
+            name: "app",
+            resource_version: "v1",
+            generation: 1,
+            observed_generation: 1,
+            spec_replicas: 2,
+            actual_replicas: 2,
+            ready_replicas: 2,
+            updated_replicas: 2,
+            terminating: false,
+        }
     }
 
     #[test]
@@ -438,7 +538,10 @@ mod intent_tests {
         assert!(!intent.still_current(&intermediate, &s, epoch(2)));
         assert!(!intent.still_current(&d, &s, epoch(3)));
         assert_eq!(next_policy_epoch(epoch(1)), Some(epoch(2)));
-        assert_eq!(next_policy_epoch(epoch(u64::MAX - 1)), Some(epoch(u64::MAX)));
+        assert_eq!(
+            next_policy_epoch(epoch(u64::MAX - 1)),
+            Some(epoch(u64::MAX))
+        );
         assert_eq!(next_policy_epoch(epoch(u64::MAX)), None);
     }
 
@@ -481,10 +584,12 @@ impl EnrolledGrowthIntent {
             replicas: policy.replicas,
             max_replicas: policy.max_replicas,
         };
-        Ok(GrowthIntent::plan(&desired, seen, policy.epoch).map(|intent| Self {
-            key: key.clone(),
-            intent,
-        }))
+        Ok(
+            GrowthIntent::plan(&desired, seen, policy.epoch).map(|intent| Self {
+                key: key.clone(),
+                intent,
+            }),
+        )
     }
 
     /// Re-read the durable policy and compare the complete scoped intent.
@@ -520,9 +625,16 @@ mod enrolled_intent_tests {
 
     fn observation() -> Observed<'static> {
         Observed {
-            uid: "d", namespace: "n", name: "app", resource_version: "opaque",
-            generation: 1, observed_generation: 1, spec_replicas: 1,
-            actual_replicas: 1, ready_replicas: 1, updated_replicas: 1,
+            uid: "d",
+            namespace: "n",
+            name: "app",
+            resource_version: "opaque",
+            generation: 1,
+            observed_generation: 1,
+            spec_replicas: 1,
+            actual_replicas: 1,
+            ready_replicas: 1,
+            updated_replicas: 1,
             terminating: false,
         }
     }
@@ -537,15 +649,29 @@ mod enrolled_intent_tests {
         assert!(EnrolledGrowthIntent::plan(&ledger, &key, key.cluster_id, &seen).is_err());
         let first = ledger.enroll_kubernetes_policy(&key, 2, 4).unwrap();
         let intent = EnrolledGrowthIntent::plan(&ledger, &key, key.cluster_id, &seen)
-            .unwrap().unwrap();
-        let second = ledger.revise_kubernetes_policy(&key, first.epoch, 3, 4).unwrap();
+            .unwrap()
+            .unwrap();
+        let second = ledger
+            .revise_kubernetes_policy(&key, first.epoch, 3, 4)
+            .unwrap();
         drop(ledger);
         let ledger = OperationLedger::open(&path).unwrap();
-        ledger.revise_kubernetes_policy(&key, second.epoch, 2, 4).unwrap();
-        assert!(!intent.still_current(&ledger, &key, key.cluster_id, &seen).unwrap());
+        ledger
+            .revise_kubernetes_policy(&key, second.epoch, 2, 4)
+            .unwrap();
+        assert!(
+            !intent
+                .still_current(&ledger, &key, key.cluster_id, &seen)
+                .unwrap()
+        );
         let fresh = EnrolledGrowthIntent::plan(&ledger, &key, key.cluster_id, &seen)
-            .unwrap().unwrap();
-        assert!(fresh.still_current(&ledger, &key, key.cluster_id, &seen).unwrap());
+            .unwrap()
+            .unwrap();
+        assert!(
+            fresh
+                .still_current(&ledger, &key, key.cluster_id, &seen)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -558,12 +684,20 @@ mod enrolled_intent_tests {
         ledger.enroll_kubernetes_policy(&a, 2, 4).unwrap();
         ledger.enroll_kubernetes_policy(&b, 2, 4).unwrap();
         let intent = EnrolledGrowthIntent::plan(&ledger, &a, a.cluster_id, &seen)
-            .unwrap().unwrap();
+            .unwrap()
+            .unwrap();
         assert!(EnrolledGrowthIntent::plan(&ledger, &a, b.cluster_id, &seen).is_err());
-        assert!(!intent.still_current(&ledger, &b, b.cluster_id, &seen).unwrap());
+        assert!(
+            !intent
+                .still_current(&ledger, &b, b.cluster_id, &seen)
+                .unwrap()
+        );
         let mut changed = observation();
         changed.uid = "replacement";
-        assert!(EnrolledGrowthIntent::plan(&ledger, &a, a.cluster_id, &changed)
-            .unwrap().is_none());
+        assert!(
+            EnrolledGrowthIntent::plan(&ledger, &a, a.cluster_id, &changed)
+                .unwrap()
+                .is_none()
+        );
     }
 }
