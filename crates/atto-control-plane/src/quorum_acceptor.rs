@@ -46,7 +46,6 @@ impl Acceptor {
             promised: ballot,
             ..self
         })
-
     }
 
     /// A single globally unique ballot must never accept two different values.
@@ -57,7 +56,6 @@ impl Acceptor {
             .accepted
             .is_some_and(|a| a.ballot == ballot && a.value != value)
         {
-
             return Err(Reject::ConflictingValue);
         }
         Ok(Self {
@@ -108,7 +106,6 @@ mod tests {
         assert_eq!(a.accept(0, [0; 32]), Err(Reject::ZeroBallot));
         for ballot in [0, 2] {
             assert_eq!(
-
                 Acceptor::restore(
                     1,
                     Some(Accepted {
@@ -116,7 +113,6 @@ mod tests {
                         value: [1; 32]
                     })
                 ),
-
                 Err(Reject::InvalidSnapshot)
             );
         }

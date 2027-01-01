@@ -6,7 +6,6 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::{fs::OpenOptions, path::Path, time::Duration};
 
-
 /// Row shape returned by `SELECT identity, promised, accepted_ballot, accepted_value`.
 type AcceptorRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
@@ -14,7 +13,6 @@ type AcceptorRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 // same-UID process or an administrator replacing the directory/ancestor.
 #[cfg(unix)]
 pub(crate) fn private_path(path: &Path, require_file: bool) -> Result<()> {
-
     use std::os::unix::fs::MetadataExt;
     let parent = path.parent().context("acceptor directory required")?;
     let dir = std::fs::symlink_metadata(parent)?;
@@ -48,7 +46,6 @@ pub(crate) fn private_path(path: &Path, require_file: bool) -> Result<()> {
 #[cfg(not(unix))]
 
 pub(crate) fn private_path(_path: &Path, _require_file: bool) -> Result<()> {
-
     anyhow::bail!("owner-only acceptor storage policy requires Unix")
 }
 
@@ -106,7 +103,6 @@ impl DurableAcceptor {
     }
 
     fn read(db: &Connection, identity: [u8; 16]) -> Result<Acceptor> {
-
         let (id, promise, ballot, value): AcceptorRow = db.query_row(
 
                 "SELECT identity, promised, accepted_ballot, accepted_value FROM quorum_acceptor WHERE singleton=1",
@@ -135,13 +131,11 @@ impl DurableAcceptor {
         };
         Acceptor::restore(promised, accepted)
             .map_err(|e| anyhow::anyhow!("invalid persisted state: {e:?}"))
-
     }
 
     pub fn prepare(&mut self, ballot: u64) -> Result<std::result::Result<Acceptor, Reject>> {
         self.apply(|a| a.prepare(ballot))
     }
-
 
     pub fn accept(
         &mut self,
@@ -219,7 +213,6 @@ mod tests {
 
     #[test]
     fn recovery_preserves_full_width_promise_and_value() {
-
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -244,12 +237,10 @@ mod tests {
                 .value,
             [9; 32]
         );
-
     }
 
     #[test]
     fn missing_identity_and_existing_provision_fail_closed() {
-
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -269,7 +260,6 @@ mod tests {
 
     #[test]
     fn independent_connections_cannot_accept_conflicting_same_ballot() {
-
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

@@ -111,7 +111,10 @@ impl HttpRuntimeClient {
 
     fn endpoint(target: &RuntimeTarget, suffix: &str) -> anyhow::Result<Url> {
         crate::config::validate_runtime_url(&target.endpoint)?;
-        anyhow::ensure!(!target.process_id.0.is_nil(), "runtime process ID must not be nil");
+        anyhow::ensure!(
+            !target.process_id.0.is_nil(),
+            "runtime process ID must not be nil"
+        );
         target
             .endpoint
             .join(&format!("__atto/control/v2/{suffix}"))
@@ -209,37 +212,74 @@ impl HttpRuntimeClient {
         target: &RuntimeTarget,
         expected: atto_control_protocol::reconciliation::ReceiptIdentity,
     ) -> anyhow::Result<atto_control_protocol::reconciliation::Observation> {
-        anyhow::ensure!(target.process_id.0 == expected.process_id && !expected.process_id.is_nil()
-            && !expected.process_generation.is_nil() && !expected.runtime_operation_id.is_nil()
-            && !expected.idempotency_key.is_nil(), "invalid runtime receipt identity");
-        let mut endpoint = Self::endpoint(target, &format!("operations/{}", expected.runtime_operation_id))?;
-        endpoint.query_pairs_mut()
-            .append_pair("process_generation", &expected.process_generation.to_string())
+        anyhow::ensure!(
+            target.process_id.0 == expected.process_id
+                && !expected.process_id.is_nil()
+                && !expected.process_generation.is_nil()
+                && !expected.runtime_operation_id.is_nil()
+                && !expected.idempotency_key.is_nil(),
+            "invalid runtime receipt identity"
+        );
+        let mut endpoint = Self::endpoint(
+            target,
+            &format!("operations/{}", expected.runtime_operation_id),
+        )?;
+        endpoint
+            .query_pairs_mut()
+            .append_pair(
+                "process_generation",
+                &expected.process_generation.to_string(),
+            )
             .append_pair("idempotency_key", &expected.idempotency_key.to_string());
-        let response = self.client.get(endpoint)
-            .bearer_auth(target.token.as_ref()).send().await
+        let response = self
+            .client
+            .get(endpoint)
+            .bearer_auth(target.token.as_ref())
+            .send()
+            .await
             .context("poll registered runtime operation")?;
-        let wire: atto_control_protocol::reconciliation::ObservationResponse = decode_response(response).await?;
-        wire.validate(expected).ok_or_else(|| anyhow!("invalid runtime operation observation"))
+        let wire: atto_control_protocol::reconciliation::ObservationResponse =
+            decode_response(response).await?;
+        wire.validate(expected)
+            .ok_or_else(|| anyhow!("invalid runtime operation observation"))
     }
 
     /// Lookup existing authoritative acceptance only; never issue a mutation.
     pub async fn recover_operation(
-        &self, target: &RuntimeTarget,
+        &self,
+        target: &RuntimeTarget,
         expected: &atto_control_protocol::reconciliation::RecoveryIdentity,
     ) -> anyhow::Result<OperationAccepted> {
-        anyhow::ensure!(target.endpoint.scheme() == "https" && target.process_id.0 == expected.process_id
-            && expected.valid(), "invalid recovery target");
-        let mut endpoint = Self::endpoint(target, &format!("operations/by-key/{}", expected.idempotency_key))?;
-        endpoint.query_pairs_mut()
-            .append_pair("process_generation", &expected.process_generation.to_string())
+        anyhow::ensure!(
+            target.endpoint.scheme() == "https"
+                && target.process_id.0 == expected.process_id
+                && expected.valid(),
+            "invalid recovery target"
+        );
+        let mut endpoint = Self::endpoint(
+            target,
+            &format!("operations/by-key/{}", expected.idempotency_key),
+        )?;
+        endpoint
+            .query_pairs_mut()
+            .append_pair(
+                "process_generation",
+                &expected.process_generation.to_string(),
+            )
             .append_pair("kind", &expected.kind)
             .append_pair("target", &expected.target)
             .append_pair("request_fingerprint", &expected.request_fingerprint);
-        let response = self.client.get(endpoint).bearer_auth(target.token.as_ref()).send().await
+        let response = self
+            .client
+            .get(endpoint)
+            .bearer_auth(target.token.as_ref())
+            .send()
+            .await
             .context("recover registered runtime receipt")?;
-        let wire: atto_control_protocol::reconciliation::RecoveryResponse = decode_response(response).await?;
-        wire.validate(expected).ok_or_else(|| anyhow!("invalid recovery receipt"))
+        let wire: atto_control_protocol::reconciliation::RecoveryResponse =
+            decode_response(response).await?;
+        wire.validate(expected)
+            .ok_or_else(|| anyhow!("invalid recovery receipt"))
     }
 
     async fn post_json<B: serde::Serialize + Sync, T: serde::de::DeserializeOwned>(
@@ -529,7 +569,11 @@ mod tests {
                 .actors(&target, boot, cursor, limit, sort)
                 .await
                 .unwrap_err();
-            assert!(!error.to_string().contains("list actors from Atto runtime process"));
+            assert!(
+                !error
+                    .to_string()
+                    .contains("list actors from Atto runtime process")
+            );
         }
     }
 

@@ -25,9 +25,9 @@ pub mod desired_scale;
 
 const SCHEMA_VERSION: i64 = 4;
 
-
-use atto_control_protocol::reconciliation::{Observation, Progress, ReceiptIdentity, admit_observation};
-
+use atto_control_protocol::reconciliation::{
+    Observation, Progress, ReceiptIdentity, admit_observation,
+};
 
 const MAX_SUMMARY_BYTES: usize = 512;
 
@@ -62,7 +62,6 @@ impl OperationStatus {
             other => bail!("unknown operation status: {other}"),
         }
     }
-
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,11 +82,17 @@ pub struct OperationRecord {
 }
 
 impl OperationRecord {
-    pub fn recovery_identity(&self) -> anyhow::Result<atto_control_protocol::reconciliation::RecoveryIdentity> {
+    pub fn recovery_identity(
+        &self,
+    ) -> anyhow::Result<atto_control_protocol::reconciliation::RecoveryIdentity> {
         let mut segments = self.target.split('/');
-        let process = segments.next().and_then(|p| p.strip_prefix("process:"))
+        let process = segments
+            .next()
+            .and_then(|p| p.strip_prefix("process:"))
             .context("missing durable process identity")?;
-        let boot = segments.next().and_then(|p| p.strip_prefix("process-generation:"))
+        let boot = segments
+            .next()
+            .and_then(|p| p.strip_prefix("process-generation:"))
             .context("missing durable process generation")?;
         let identity = atto_control_protocol::reconciliation::RecoveryIdentity {
             process_id: Uuid::parse_str(process)?,
@@ -103,7 +108,11 @@ impl OperationRecord {
 
     /// Recover the authoritative receipt identity from durable v2 fields.
     pub fn receipt_identity(&self) -> anyhow::Result<ReceiptIdentity> {
-        anyhow::ensure!(self.runtime_accepted_at_unix_ms.is_some_and(|at| at > 0 && at <= i64::MAX as u64), "invalid durable receipt timestamp");
+        anyhow::ensure!(
+            self.runtime_accepted_at_unix_ms
+                .is_some_and(|at| at > 0 && at <= i64::MAX as u64),
+            "invalid durable receipt timestamp"
+        );
         // The v2 API records canonical UUIDs in the durable target before dispatch.
         let mut segments = self.target.split('/');
         let process_id = segments
@@ -117,12 +126,18 @@ impl OperationRecord {
         let expected = ReceiptIdentity {
             process_id: Uuid::parse_str(process_id)?,
             process_generation: Uuid::parse_str(process_generation)?,
-            runtime_operation_id: self.runtime_operation_id
+            runtime_operation_id: self
+                .runtime_operation_id
                 .ok_or_else(|| anyhow!("missing durable runtime receipt"))?,
             idempotency_key: self.idempotency_key,
         };
-        anyhow::ensure!(!expected.process_id.is_nil() && !expected.process_generation.is_nil()
-            && !expected.runtime_operation_id.is_nil() && !expected.idempotency_key.is_nil(), "invalid durable receipt identity");
+        anyhow::ensure!(
+            !expected.process_id.is_nil()
+                && !expected.process_generation.is_nil()
+                && !expected.runtime_operation_id.is_nil()
+                && !expected.idempotency_key.is_nil(),
+            "invalid durable receipt identity"
+        );
         Ok(expected)
     }
 }
@@ -162,7 +177,6 @@ pub struct AuditPage {
     pub next_cursor: Option<i64>,
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KubernetesPolicyKey {
     pub cluster_id: Uuid,
@@ -200,17 +214,30 @@ fn read_kubernetes_policy(
     connection: &Connection,
     key: &KubernetesPolicyKey,
 ) -> anyhow::Result<KubernetesPolicy> {
-    let (bytes, replicas, max_replicas): (Vec<u8>, u32, u32) = connection.query_row(
-        "SELECT epoch,replicas,max_replicas FROM kubernetes_policy_v1
+    let (bytes, replicas, max_replicas): (Vec<u8>, u32, u32) = connection
+        .query_row(
+            "SELECT epoch,replicas,max_replicas FROM kubernetes_policy_v1
          WHERE cluster_id=?1 AND deployment_uid=?2 AND namespace=?3 AND name=?4",
-        params![key.cluster_id.to_string(), key.deployment_uid, key.namespace, key.name],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).context("read enrolled Kubernetes policy")?;
-    let bytes: [u8; 8] = bytes.try_into().map_err(|_| anyhow!("invalid policy epoch length"))?;
+            params![
+                key.cluster_id.to_string(),
+                key.deployment_uid,
+                key.namespace,
+                key.name
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .context("read enrolled Kubernetes policy")?;
+    let bytes: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| anyhow!("invalid policy epoch length"))?;
     let epoch = std::num::NonZeroU64::new(u64::from_be_bytes(bytes))
         .context("invalid zero policy epoch")?;
     validate_kubernetes_capacity(replicas, max_replicas)?;
-    Ok(KubernetesPolicy { epoch, replicas, max_replicas })
+    Ok(KubernetesPolicy {
+        epoch,
+        replicas,
+        max_replicas,
+    })
 }
 
 pub struct OperationLedger {
@@ -218,7 +245,6 @@ pub struct OperationLedger {
 }
 
 impl OperationLedger {
-
     /// Reserve one growth operation against a current enrolled policy. This
     /// records local admission only: it does not authorize or perform remote I/O.
     /// This draft intentionally has no release path until remote outcome
@@ -235,8 +261,8 @@ impl OperationLedger {
             bail!("invalid Kubernetes reservation identity");
         }
         validate_field("resource version", seen.resource_version, 256)?;
-        let generation = i64::try_from(seen.generation)
-            .context("Kubernetes generation exceeds signed range")?;
+        let generation =
+            i64::try_from(seen.generation).context("Kubernetes generation exceeds signed range")?;
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let policy = read_kubernetes_policy(&tx, key)?;
@@ -258,8 +284,16 @@ impl OperationLedger {
              (cluster_id,deployment_uid,operation_id,epoch,resource_version,generation,
               previous_replicas,target_replicas,state)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'reserved')",
-            params![key.cluster_id.to_string(), key.deployment_uid, operation_id.to_string(),
-                epoch.as_slice(), seen.resource_version, generation, seen.spec_replicas, replicas],
+            params![
+                key.cluster_id.to_string(),
+                key.deployment_uid,
+                operation_id.to_string(),
+                epoch.as_slice(),
+                seen.resource_version,
+                generation,
+                seen.spec_replicas,
+                replicas
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -278,7 +312,11 @@ impl OperationLedger {
         let changed = tx.execute(
             "UPDATE kubernetes_growth_reservation_v1 SET state='uncertain'
              WHERE cluster_id=?1 AND deployment_uid=?2 AND operation_id=?3",
-            params![key.cluster_id.to_string(), key.deployment_uid, operation_id.to_string()],
+            params![
+                key.cluster_id.to_string(),
+                key.deployment_uid,
+                operation_id.to_string()
+            ],
         )?;
         if changed != 1 {
             bail!("no matching Kubernetes reservation");
@@ -286,7 +324,6 @@ impl OperationLedger {
         tx.commit()?;
         Ok(())
     }
-
 
     /// Explicit enrollment only. An existing identity cannot be reset to epoch one.
     pub fn enroll_kubernetes_policy(
@@ -304,11 +341,22 @@ impl OperationLedger {
             "INSERT INTO kubernetes_policy_v1
              (cluster_id,deployment_uid,namespace,name,epoch,replicas,max_replicas)
              VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![key.cluster_id.to_string(), key.deployment_uid, key.namespace,
-                key.name, epoch.as_slice(), replicas, max_replicas],
+            params![
+                key.cluster_id.to_string(),
+                key.deployment_uid,
+                key.namespace,
+                key.name,
+                epoch.as_slice(),
+                replicas,
+                max_replicas
+            ],
         )?;
         tx.commit()?;
-        Ok(KubernetesPolicy { epoch: std::num::NonZeroU64::MIN, replicas, max_replicas })
+        Ok(KubernetesPolicy {
+            epoch: std::num::NonZeroU64::MIN,
+            replicas,
+            max_replicas,
+        })
     }
 
     /// Read a previously enrolled policy. Missing or mismatched identity fails closed.
@@ -351,14 +399,26 @@ impl OperationLedger {
         let changed = tx.execute(
             "UPDATE kubernetes_policy_v1 SET epoch=?1,replicas=?2,max_replicas=?3
              WHERE cluster_id=?4 AND deployment_uid=?5 AND namespace=?6 AND name=?7 AND epoch=?8",
-            params![next_bytes.as_slice(), replicas, max_replicas, key.cluster_id.to_string(),
-                key.deployment_uid, key.namespace, key.name, old_bytes.as_slice()],
+            params![
+                next_bytes.as_slice(),
+                replicas,
+                max_replicas,
+                key.cluster_id.to_string(),
+                key.deployment_uid,
+                key.namespace,
+                key.name,
+                old_bytes.as_slice()
+            ],
         )?;
         if changed != 1 {
             bail!("Kubernetes policy update lost its precondition");
         }
         tx.commit()?;
-        Ok(KubernetesPolicy { epoch: next, replicas, max_replicas })
+        Ok(KubernetesPolicy {
+            epoch: next,
+            replicas,
+            max_replicas,
+        })
     }
 
     /// Open or create a durable ledger at `path`. Parent directories must
@@ -646,8 +706,10 @@ impl OperationLedger {
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
         if !matches!(&current.status, OperationStatus::Pending) {
-            if matches!(&current.status, OperationStatus::Accepted | OperationStatus::Running | OperationStatus::Converged)
-                && current.runtime_operation_id == Some(runtime_operation_id)
+            if matches!(
+                &current.status,
+                OperationStatus::Accepted | OperationStatus::Running | OperationStatus::Converged
+            ) && current.runtime_operation_id == Some(runtime_operation_id)
                 && current.runtime_accepted_at_unix_ms == Some(accepted_at_unix_ms)
             {
                 tx.commit()?;
@@ -708,14 +770,19 @@ impl OperationLedger {
         let current = load_operation(&tx, operation_id)?
             .ok_or_else(|| anyhow!("unknown operation {operation_id}"))?;
         let expected = current.receipt_identity()?;
-        let previous: Option<Vec<u8>> = tx.query_row(
-            "SELECT last_sequence FROM operation_observations WHERE operation_id=?1",
-            [operation_id.to_string()],
-            |row| row.get(0),
-        ).optional()?;
+        let previous: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT last_sequence FROM operation_observations WHERE operation_id=?1",
+                [operation_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
         let last_sequence = match previous {
             Some(bytes) => u64::from_be_bytes(
-                bytes.as_slice().try_into().map_err(|_| anyhow!("invalid durable sequence"))?
+                bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow!("invalid durable sequence"))?,
             ),
             None => 0,
         };
@@ -729,14 +796,19 @@ impl OperationLedger {
         // Exact authenticated replay of a previously committed observation is
         // a read-only success. Foreign, zero, stale and contradictory reports
         // still fail closed. Never append a second audit event for a replay.
-        if authenticated && expected == report.identity
+        if authenticated
+            && expected == report.identity
             && !expected.process_id.is_nil()
             && !expected.process_generation.is_nil()
             && !expected.runtime_operation_id.is_nil()
             && !expected.idempotency_key.is_nil()
-            && last_sequence != 0 && report.sequence == last_sequence
+            && last_sequence != 0
+            && report.sequence == last_sequence
             && progress == report.progress
-            && matches!(progress, Progress::Running | Progress::Converged | Progress::Failed)
+            && matches!(
+                progress,
+                Progress::Running | Progress::Converged | Progress::Failed
+            )
         {
             tx.commit()?;
             return Ok(current);
@@ -755,17 +827,33 @@ impl OperationLedger {
         tx.execute(
             "INSERT INTO operation_observations(operation_id,last_sequence) VALUES(?1,?2)
              ON CONFLICT(operation_id) DO UPDATE SET last_sequence=excluded.last_sequence",
-            params![operation_id.to_string(), report.sequence.to_be_bytes().as_slice()],
+            params![
+                operation_id.to_string(),
+                report.sequence.to_be_bytes().as_slice()
+            ],
         )?;
         tx.execute(
             "UPDATE operations SET status=?1,updated_at_unix_ms=?2,failure_code=?3
              WHERE operation_id=?4",
-            params![next.as_str(), now as i64, failure_code, operation_id.to_string()],
+            params![
+                next.as_str(),
+                now as i64,
+                failure_code,
+                operation_id.to_string()
+            ],
         )?;
         insert_event(
-            &tx, Some(operation_id), &current.principal, "operation.reconcile",
-            &current.target, next.as_str(), failure_code, None, None,
-            "Authenticated runtime progress observation", now,
+            &tx,
+            Some(operation_id),
+            &current.principal,
+            "operation.reconcile",
+            &current.target,
+            next.as_str(),
+            failure_code,
+            None,
+            None,
+            "Authenticated runtime progress observation",
+            now,
         )?;
         tx.commit()?;
         let mut updated = current;
@@ -1193,10 +1281,20 @@ mod tests {
         {
             let ledger = OperationLedger::open(&path).unwrap();
             id = ledger.record_intent(&command).unwrap().0.operation_id;
-            let running = Observation { identity, sequence: u64::MAX - 1, progress: Progress::Running };
+            let running = Observation {
+                identity,
+                sequence: u64::MAX - 1,
+                progress: Progress::Running,
+            };
             assert!(ledger.reconcile_observation(id, true, running).is_err());
-            ledger.accept_runtime_operation(id, identity.runtime_operation_id, 1, "accepted").unwrap();
-            assert!(ledger.accept_runtime_operation(id, identity.runtime_operation_id, 2, "accepted").is_err());
+            ledger
+                .accept_runtime_operation(id, identity.runtime_operation_id, 1, "accepted")
+                .unwrap();
+            assert!(
+                ledger
+                    .accept_runtime_operation(id, identity.runtime_operation_id, 2, "accepted")
+                    .is_err()
+            );
             assert!(ledger.reconcile_observation(id, false, running).is_err());
             let mut foreign = running;
             foreign.identity.process_generation = Uuid::new_v4();
@@ -1206,20 +1304,63 @@ mod tests {
                  WHEN NEW.action='operation.reconcile' BEGIN SELECT RAISE(ABORT,'fault injection'); END;"
             ).unwrap();
             assert!(ledger.reconcile_observation(id, true, running).is_err());
-            assert_eq!(ledger.get_operation(id).unwrap().unwrap().status, OperationStatus::Accepted);
+            assert_eq!(
+                ledger.get_operation(id).unwrap().unwrap().status,
+                OperationStatus::Accepted
+            );
             assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
-            ledger.lock().unwrap().execute_batch("DROP TRIGGER fail_reconciliation_audit").unwrap();
-            assert_eq!(ledger.reconcile_observation(id, true, running).unwrap().status, OperationStatus::Running);
+            ledger
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER fail_reconciliation_audit")
+                .unwrap();
+            assert_eq!(
+                ledger
+                    .reconcile_observation(id, true, running)
+                    .unwrap()
+                    .status,
+                OperationStatus::Running
+            );
         }
         let ledger = OperationLedger::open(&path).unwrap();
-        let stale = Observation { identity, sequence: u64::MAX - 1, progress: Progress::Converged };
+        let stale = Observation {
+            identity,
+            sequence: u64::MAX - 1,
+            progress: Progress::Converged,
+        };
         assert!(ledger.reconcile_observation(id, true, stale).is_err());
-        let final_report = Observation { sequence: u64::MAX, ..stale };
-        assert_eq!(ledger.reconcile_observation(id, true, final_report).unwrap().status, OperationStatus::Converged);
-        assert_eq!(ledger.reconcile_observation(id, true, final_report).unwrap().status, OperationStatus::Converged);
-        assert!(ledger.reconcile_observation(id, false, final_report).is_err());
-        let contradiction = Observation { progress: Progress::Failed, ..final_report };
-        assert!(ledger.reconcile_observation(id, true, contradiction).is_err());
+        let final_report = Observation {
+            sequence: u64::MAX,
+            ..stale
+        };
+        assert_eq!(
+            ledger
+                .reconcile_observation(id, true, final_report)
+                .unwrap()
+                .status,
+            OperationStatus::Converged
+        );
+        assert_eq!(
+            ledger
+                .reconcile_observation(id, true, final_report)
+                .unwrap()
+                .status,
+            OperationStatus::Converged
+        );
+        assert!(
+            ledger
+                .reconcile_observation(id, false, final_report)
+                .is_err()
+        );
+        let contradiction = Observation {
+            progress: Progress::Failed,
+            ..final_report
+        };
+        assert!(
+            ledger
+                .reconcile_observation(id, true, contradiction)
+                .is_err()
+        );
         assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 4);
     }
 
@@ -1477,17 +1618,39 @@ mod tests {
         let mut command = intent(key);
         command.target = format!("process:{process}/process-generation:{boot}/group:workers");
         let id = ledger.record_intent(&command).unwrap().0.operation_id;
-        ledger.accept_runtime_operation(id, runtime, 1, "accepted").unwrap();
-        ledger.lock().unwrap().execute(
-            "UPDATE operations SET runtime_accepted_at_unix_ms=0 WHERE operation_id=?1",
-            [id.to_string()],
-        ).unwrap();
-        assert!(ledger.reconcile_observation(id, true, Observation {
-            identity: ReceiptIdentity { process_id: process, process_generation: boot,
-                runtime_operation_id: runtime, idempotency_key: key },
-            sequence: 1, progress: Progress::Converged,
-        }).is_err());
-        assert_eq!(ledger.get_operation(id).unwrap().unwrap().status, OperationStatus::Accepted);
+        ledger
+            .accept_runtime_operation(id, runtime, 1, "accepted")
+            .unwrap();
+        ledger
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE operations SET runtime_accepted_at_unix_ms=0 WHERE operation_id=?1",
+                [id.to_string()],
+            )
+            .unwrap();
+        assert!(
+            ledger
+                .reconcile_observation(
+                    id,
+                    true,
+                    Observation {
+                        identity: ReceiptIdentity {
+                            process_id: process,
+                            process_generation: boot,
+                            runtime_operation_id: runtime,
+                            idempotency_key: key
+                        },
+                        sequence: 1,
+                        progress: Progress::Converged,
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(
+            ledger.get_operation(id).unwrap().unwrap().status,
+            OperationStatus::Accepted
+        );
         assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 2);
     }
 
@@ -1571,23 +1734,44 @@ mod tests {
             idempotency_key: Uuid::new_v4(),
         };
         let mut command = intent(identity.idempotency_key);
-        command.target = format!("process:{}/process-generation:{}/group:workers",
-            identity.process_id, identity.process_generation);
+        command.target = format!(
+            "process:{}/process-generation:{}/group:workers",
+            identity.process_id, identity.process_generation
+        );
         let id = ledger.record_intent(&command).unwrap().0.operation_id;
-        ledger.accept_runtime_operation(id, identity.runtime_operation_id, 1, "accepted").unwrap();
+        ledger
+            .accept_runtime_operation(id, identity.runtime_operation_id, 1, "accepted")
+            .unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let handles: Vec<_> = [Progress::Converged, Progress::Failed].into_iter().map(|progress| {
-            let db = OperationLedger::open(&path).unwrap();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                db.reconcile_observation(id, true, Observation { identity, sequence: 1, progress })
+        let handles: Vec<_> = [Progress::Converged, Progress::Failed]
+            .into_iter()
+            .map(|progress| {
+                let db = OperationLedger::open(&path).unwrap();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    db.reconcile_observation(
+                        id,
+                        true,
+                        Observation {
+                            identity,
+                            sequence: 1,
+                            progress,
+                        },
+                    )
+                })
             })
-        }).collect();
-        let results: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
         assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
         let record = ledger.get_operation(id).unwrap().unwrap();
-        assert!(matches!(record.status, OperationStatus::Converged | OperationStatus::Failed));
+        assert!(matches!(
+            record.status,
+            OperationStatus::Converged | OperationStatus::Failed
+        ));
         assert_eq!(ledger.list_audit(None, 10).unwrap().events.len(), 3);
     }
 
@@ -1596,8 +1780,14 @@ mod tests {
         let ledger = OperationLedger::open_in_memory().unwrap();
         let (record, _) = ledger.record_intent(&intent(Uuid::new_v4())).unwrap();
         let receipt = Uuid::new_v4();
-        ledger.accept_runtime_operation(record.operation_id, receipt, 1, "accepted").unwrap();
-        assert!(ledger.record_runtime_rejection(record.operation_id, "rejected", "late rejection").is_err());
+        ledger
+            .accept_runtime_operation(record.operation_id, receipt, 1, "accepted")
+            .unwrap();
+        assert!(
+            ledger
+                .record_runtime_rejection(record.operation_id, "rejected", "late rejection")
+                .is_err()
+        );
         let after = ledger.get_operation(record.operation_id).unwrap().unwrap();
         assert_eq!(after.status, OperationStatus::Accepted);
         assert_eq!(after.runtime_operation_id, Some(receipt));
@@ -1754,17 +1944,29 @@ mod kubernetes_policy_tests {
         let ledger = OperationLedger::open(&path).unwrap();
         let first = ledger.enroll_kubernetes_policy(&key, 2, 4).unwrap();
         assert!(ledger.enroll_kubernetes_policy(&key, 2, 4).is_err());
-        let second = ledger.revise_kubernetes_policy(&key, first.epoch, 3, 4).unwrap();
+        let second = ledger
+            .revise_kubernetes_policy(&key, first.epoch, 3, 4)
+            .unwrap();
         drop(ledger);
         let ledger = OperationLedger::open(&path).unwrap();
         assert_eq!(ledger.kubernetes_policy(&key).unwrap(), second);
-        let third = ledger.revise_kubernetes_policy(&key, second.epoch, 2, 4).unwrap();
+        let third = ledger
+            .revise_kubernetes_policy(&key, second.epoch, 2, 4)
+            .unwrap();
         assert_eq!(third.epoch.get(), 3);
-        assert!(ledger.revise_kubernetes_policy(&key, first.epoch, 2, 4).is_err());
+        assert!(
+            ledger
+                .revise_kubernetes_policy(&key, first.epoch, 2, 4)
+                .is_err()
+        );
         let mut wrong = key.clone();
         wrong.namespace = "other".into();
         assert!(ledger.kubernetes_policy(&wrong).is_err());
-        assert!(ledger.revise_kubernetes_policy(&key, third.epoch, 5, 4).is_err());
+        assert!(
+            ledger
+                .revise_kubernetes_policy(&key, third.epoch, 5, 4)
+                .is_err()
+        );
         assert_eq!(ledger.kubernetes_policy(&key).unwrap(), third);
     }
 
@@ -1780,11 +1982,13 @@ mod kubernetes_policy_tests {
         let (x, y) = std::thread::scope(|scope| {
             let x = scope.spawn(|| {
                 barrier.wait();
-                a.revise_kubernetes_policy(&key, initial.epoch, 2, 4).is_ok()
+                a.revise_kubernetes_policy(&key, initial.epoch, 2, 4)
+                    .is_ok()
             });
             let y = scope.spawn(|| {
                 barrier.wait();
-                b.revise_kubernetes_policy(&key, initial.epoch, 3, 4).is_ok()
+                b.revise_kubernetes_policy(&key, initial.epoch, 3, 4)
+                    .is_ok()
             });
             (x.join().unwrap(), y.join().unwrap())
         });
@@ -1803,33 +2007,71 @@ mod kubernetes_reservation_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.sqlite");
         let key = KubernetesPolicyKey {
-            cluster_id: Uuid::new_v4(), deployment_uid: "d".into(),
-            namespace: "n".into(), name: "app".into(),
+            cluster_id: Uuid::new_v4(),
+            deployment_uid: "d".into(),
+            namespace: "n".into(),
+            name: "app".into(),
         };
         let seen = Observed {
-            uid: "d", namespace: "n", name: "app", resource_version: "opaque",
-            generation: 1, observed_generation: 1, spec_replicas: 1,
-            actual_replicas: 1, ready_replicas: 1, updated_replicas: 1,
+            uid: "d",
+            namespace: "n",
+            name: "app",
+            resource_version: "opaque",
+            generation: 1,
+            observed_generation: 1,
+            spec_replicas: 1,
+            actual_replicas: 1,
+            ready_replicas: 1,
+            updated_replicas: 1,
             terminating: false,
         };
         let ledger = OperationLedger::open(&path).unwrap();
         let policy = ledger.enroll_kubernetes_policy(&key, 2, 4).unwrap();
         let op = Uuid::new_v4();
-        assert!(ledger.reserve_kubernetes_growth(&key, Uuid::new_v4(), op, &seen).is_err());
-        ledger.reserve_kubernetes_growth(&key, key.cluster_id, op, &seen).unwrap();
+        assert!(
+            ledger
+                .reserve_kubernetes_growth(&key, Uuid::new_v4(), op, &seen)
+                .is_err()
+        );
+        ledger
+            .reserve_kubernetes_growth(&key, key.cluster_id, op, &seen)
+            .unwrap();
         drop(ledger);
         let ledger = OperationLedger::open(&path).unwrap();
-        assert!(ledger.reserve_kubernetes_growth(&key, key.cluster_id, op, &seen).is_err());
-        assert!(ledger.reserve_kubernetes_growth(&key, key.cluster_id, Uuid::new_v4(), &seen).is_err());
-        assert!(ledger.revise_kubernetes_policy(&key, policy.epoch, 3, 4).is_err());
-        assert!(ledger.mark_kubernetes_growth_uncertain(&key, Uuid::new_v4()).is_err());
+        assert!(
+            ledger
+                .reserve_kubernetes_growth(&key, key.cluster_id, op, &seen)
+                .is_err()
+        );
+        assert!(
+            ledger
+                .reserve_kubernetes_growth(&key, key.cluster_id, Uuid::new_v4(), &seen)
+                .is_err()
+        );
+        assert!(
+            ledger
+                .revise_kubernetes_policy(&key, policy.epoch, 3, 4)
+                .is_err()
+        );
+        assert!(
+            ledger
+                .mark_kubernetes_growth_uncertain(&key, Uuid::new_v4())
+                .is_err()
+        );
         ledger.mark_kubernetes_growth_uncertain(&key, op).unwrap();
-        assert!(ledger.revise_kubernetes_policy(&key, policy.epoch, 3, 4).is_err());
+        assert!(
+            ledger
+                .revise_kubernetes_policy(&key, policy.epoch, 3, 4)
+                .is_err()
+        );
         let connection = ledger.lock().unwrap();
-        let state: String = connection.query_row(
-            "SELECT state FROM kubernetes_growth_reservation_v1 WHERE operation_id=?1",
-            [op.to_string()], |row| row.get(0),
-        ).unwrap();
+        let state: String = connection
+            .query_row(
+                "SELECT state FROM kubernetes_growth_reservation_v1 WHERE operation_id=?1",
+                [op.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(state, "uncertain");
     }
 }
