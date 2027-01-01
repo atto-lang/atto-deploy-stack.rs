@@ -1,0 +1,12 @@
+{
+  "name": "@atto-lang/deploy-stack-web-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Playwright checks that drive the real web console binary",
+  "scripts": {
+    "install:browsers": "playwright install chromium firefox webkit",
+    "test": "node --test --test-concurrency=1 *.e2e.mjs"
+  },
+  "engines": { "node": ">=22" },
+  "devDependencies": { "playwright": "1.65.0" }
+}
